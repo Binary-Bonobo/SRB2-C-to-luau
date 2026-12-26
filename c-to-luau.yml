@@ -1,0 +1,121 @@
+name: SRB2 C to Luau
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      publish_luau_build:
+        description: Publish generated luau_out/ to the luau-build branch
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: c-to-luau-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  transpile:
+    name: Clang AST transpilation
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Check out SRB2
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Clang, LLVM, Python and C header dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang llvm lld python3 \
+            zlib1g-dev libpng-dev pkg-config
+          clang --version
+          python3 --version
+
+      - name: Run Clang/codegen regression tests
+        run: bash tools/c2luau/smoke-test.sh "$RUNNER_TEMP/c2luau-smoke"
+
+      - name: Transpile the Roblox-targeted SRB2 source set
+        run: |
+          python3 tools/c2luau/c2luau.py \
+            --root . \
+            --source-dir src \
+            --out luau_out \
+            --exclude-dir android \
+            --exclude-dir win32 \
+            --exclude-dir sdl \
+            --exclude-dir dedicated \
+            --exclude-dir dummy \
+            --exclude-dir hardware \
+            --continue-on-parse-error
+
+      - name: Validate translation report
+        run: |
+          python3 - <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+          report_path = Path("luau_out/translation-report.json")
+          if not report_path.exists():
+              raise SystemExit("Compiler did not produce translation-report.json")
+          report = json.loads(report_path.read_text())
+          print(f"Translated {report['sources_translated']}/{report['sources_requested']} C files")
+          print(f"Unsupported AST nodes: {report['unsupported_count']}")
+          print(f"Clang parse failures: {len(report['parse_failures'])}")
+          if not report["sources_translated"]:
+              raise SystemExit("No C translation units were translated")
+          if report["unsupported_count"]:
+              print("::warning::Some C AST nodes are not lowered yet; inspect translation-report.json")
+          if report["parse_failures"]:
+              for item in report["parse_failures"]:
+                  print(f"PARSE FAILURE: {item['source']}\n{item['error']}")
+              raise SystemExit("One or more C translation units failed Clang parsing")
+          PY
+
+      - name: Upload generated Luau build
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: srb2-luau-${{ github.sha }}
+          path: luau_out/
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Preserve output for optional branch publication
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_luau_build
+        run: |
+          mkdir -p "$RUNNER_TEMP/srb2-luau-output"
+          cp -a luau_out/. "$RUNNER_TEMP/srb2-luau-output/"
+
+      - name: Publish generated output to luau-build branch
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_luau_build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git fetch origin luau-build || true
+          if git show-ref --verify --quiet refs/remotes/origin/luau-build; then
+            git switch --force-create luau-build origin/luau-build
+            git rm -rf .
+          else
+            git switch --orphan luau-build
+            git rm -rf .
+          fi
+          mkdir -p luau_out
+          cp -a "$RUNNER_TEMP/srb2-luau-output/." luau_out/
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add luau_out
+          if git diff --cached --quiet; then
+            echo "No generated changes to publish."
+            exit 0
+          fi
+          git commit -m "Build SRB2 Luau output"
+          git push origin luau-build

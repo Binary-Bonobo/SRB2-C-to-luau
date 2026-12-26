@@ -1,0 +1,1818 @@
+#!/usr/bin/env python3
+"""Clang-AST based C -> Luau translator for the SRB2 codebase.
+
+This is deliberately an AST frontend: the C preprocessor, header search,
+conditional compilation, typedef resolution, and expression parsing are done
+by Clang. Unsupported constructs are reported instead of silently rewritten.
+"""
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+from typing import Any, Iterable
+
+
+class TranslationError(RuntimeError):
+    pass
+
+
+LUAU_KEYWORDS = {"and", "break", "do", "else", "elseif", "end", "false", "for", "function", "if", "in", "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while", "continue", "export", "type"}
+# External platform APIs are lowered to explicit Roblox compatibility stubs only
+# when no implementation is compiled in the selected C source set.
+EXTERNAL_PLATFORM_PREFIXES = ("I_", "SDL_", "SDLNet_", "TTF_", "Mix_", "IMG_")
+
+def clean_name(s: str) -> str:
+    """Return a legal Luau local/type/function identifier for a C name."""
+    if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", s) and s not in LUAU_KEYWORDS:
+        return s
+    if s in LUAU_KEYWORDS:
+        return "_c_" + s
+    return "_c_" + re.sub(r"[^A-Za-z0-9_]", "_", s)
+
+def clean_field(s: str) -> str:
+    """Return field/table-key syntax, using brackets for Luau keywords."""
+    if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", s) and s not in LUAU_KEYWORDS:
+        return s
+    return "[" + luau_string(s) + "]"
+
+
+def luau_string(s: str) -> str:
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r") + '"'
+
+
+def children(node: dict[str, Any]) -> list[dict[str, Any]]:
+    return [x for x in node.get("inner", []) if isinstance(x, dict)]
+
+
+def strip_implicit(node: dict[str, Any]) -> dict[str, Any]:
+    while node.get("kind") in {"ImplicitCastExpr", "ParenExpr", "ExprWithCleanups", "FullExpr", "ConstantExpr", "MaterializeTemporaryExpr", "CXXBindTemporaryExpr"} and children(node):
+        node = children(node)[0]
+    return node
+
+
+def node_file(node: dict[str, Any]) -> str | None:
+    loc = node.get("loc") or node.get("range", {}).get("begin") or {}
+    for key in ("file",):
+        if isinstance(loc.get(key), str):
+            return loc[key]
+    for sub in ("expansionLoc", "spellingLoc"):
+        v = loc.get(sub, {})
+        if isinstance(v.get("file"), str):
+            return v["file"]
+    return None
+
+
+def c_type(node: dict[str, Any]) -> str:
+    return node.get("type", {}).get("desugaredQualType") or node.get("type", {}).get("qualType") or "int"
+
+
+def type_is_pointer(t: str) -> bool:
+    cleaned = t.replace("const ", "").replace("volatile ", "").replace("restrict ", "")
+    return bool(re.search(r"\*\s*$", cleaned) or re.search(r"\(\s*\*", cleaned))
+
+
+def is_null_pointer_value(node: dict[str, Any]) -> bool:
+    raw = strip_implicit(node)
+    # NULL is frequently spelled as ((void *)0) in SRB2 headers; unwrap the
+    # explicit C cast as well as Clang's implicit conversion wrappers.
+    while raw.get("kind") in {"CStyleCastExpr", "CXXStaticCastExpr", "CXXReinterpretCastExpr", "CXXConstCastExpr"} and children(raw):
+        raw = strip_implicit(children(raw)[0])
+    return raw.get("kind") in {"GNUNullExpr", "CXXNullPtrLiteralExpr"} or (
+        raw.get("kind") == "IntegerLiteral" and str(raw.get("value", "")) in {"0", "0U", "0L", "0UL"}
+    )
+
+
+def type_is_byte_pointer(t: str) -> bool:
+    t = t.replace("const ", "").replace("volatile ", "")
+    return bool(re.search(r"\b(UINT8|uint8_t|unsigned char|BYTE|byte)\s*\*\s*$", t))
+
+
+def type_is_byte_array(t: str) -> bool:
+    t = t.replace("const ", "").replace("volatile ", "")
+    return bool(re.search(r"\b(UINT8|uint8_t|unsigned char|BYTE|byte)\s*(?:\[[^]]*\])+", t))
+
+
+def byte_array_size(t: str) -> int | None:
+    if not type_is_byte_array(t):
+        return None
+    dims = re.findall(r"\[(\d+)\]", t)
+    if not dims:
+        return None
+    size = 1
+    for dim in dims:
+        size *= int(dim)
+    return size
+
+
+def luau_type(t: str, *, is_union: bool = False) -> str:
+    """Best-effort Luau annotation. C pointers to aggregates retain table identity."""
+    raw = t.strip()
+    t = raw.replace("const ", "").replace("volatile ", "").replace("restrict ", "")
+    t = re.sub(r"\b(struct|union)\s+", "", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    if t == "void":
+        return "()"
+    if t in {"void *", "FILE *", "FILE"}:
+        return "any"
+    if "(*)" in t or re.search(r"\(\s*\*", t):
+        return "((...any) -> any)?"
+    if type_is_byte_pointer(t):
+        return "buffer?"
+    if type_is_byte_array(t):
+        return "buffer"
+    if t.endswith("*"):
+        base = t[:-1].strip()
+        if base in {"char", "signed char"}:
+            return "string?"
+        inner = luau_type(base)
+        # Luau's optional type suffix is idempotent; avoid invalid `T??`
+        # when modelling C pointer-to-pointer fields with nullable bases.
+        return inner if inner.endswith("?") else inner + "?"
+    if "[" in t and "]" in t:
+        base = t.split("[", 1)[0].strip()
+        return "{" + luau_type(base) + "}"
+    if t in {"float", "double", "long double"}:
+        return "number"
+    if t in {"bool", "_Bool"}:
+        return "boolean"
+    if t in {"char", "signed char", "unsigned char", "short", "unsigned short", "int", "unsigned int", "long", "unsigned long", "long long", "unsigned long long", "size_t", "ssize_t", "fixed_t", "ufixed_t", "angle_t", "tic_t", "INT8", "UINT8", "INT16", "UINT16", "INT32", "UINT32", "INT64", "UINT64", "boolean", "boolean_t"}:
+        return "number"
+    # C function typedefs and named structs become Luau table/function types.
+    return clean_name(t.split(" ")[-1]) if t else "any"
+
+
+def default_value(t: str) -> str:
+    raw = t.strip()
+    t0 = raw.replace("const ", "").replace("volatile ", "").strip()
+    if type_is_byte_pointer(t0):
+        return "nil"
+    if type_is_byte_array(t0):
+        size = byte_array_size(t0)
+        return f"buffer.create({size})" if size is not None else "buffer.create(0)"
+    if "(*)" in t0 or re.search(r"\(\s*\*", t0):
+        return "nil"
+    if t0.endswith("*"):
+        return "nil"
+    if "[" in t0 and "]" in t0:
+        return "{}"
+    if t0 in {"float", "double", "long double"}:
+        return "0.0"
+    if t0 in {"bool", "_Bool"}:
+        return "false"
+    if t0 in {"char *", "const char *"}:
+        return '""'
+    if re.search(r"\b(struct|union)\s+", t0):
+        return "{}"
+    return "0"
+
+
+@dataclasses.dataclass
+class Record:
+    name: str
+    fields: list[tuple[str, str]]
+    union: bool = False
+    source_file: str | None = None
+    source_line: int | None = None
+    layout_tag: str | None = None
+
+
+@dataclasses.dataclass
+class Decl:
+    name: str
+    kind: str
+    ctype: str
+    node: dict[str, Any]
+    storage: str = ""
+
+
+class ClangFrontend:
+    def __init__(self, root: Path, clang: str, extra_args: list[str], defines: list[str], includes: list[str]):
+        self.root = root.resolve()
+        self.clang = clang
+        self.extra_args = extra_args
+        self.defines = defines
+        self.includes = includes
+        self.record_sizes_by_tag: dict[str, int] = {}
+        self.record_sizes_by_loc: dict[tuple[str, int], int] = {}
+
+    def _collect_record_layouts(self, text: str) -> None:
+        for chunk in text.split("*** Dumping AST Record Layout")[1:]:
+            size_match = re.search(r"\[sizeof=(\d+),\s*align=\d+\]", chunk)
+            title = re.search(r"^\s*0\s*\|\s*(?:struct|union)\s+([^\n]+)", chunk)
+            if not size_match or not title:
+                continue
+            size = int(size_match.group(1))
+            name = title.group(1).strip()
+            if name.startswith("(unnamed at "):
+                loc = re.search(r"\(unnamed at (.*):(\d+):\d+\)", name)
+                if loc:
+                    layout_path = Path(loc.group(1)).resolve()
+                    try:
+                        layout_name = layout_path.relative_to(self.root).as_posix()
+                    except ValueError:
+                        layout_name = layout_path.as_posix()
+                    self.record_sizes_by_loc[(layout_name, int(loc.group(2)))] = size
+            elif name and not name.startswith("("):
+                self.record_sizes_by_tag[name.split()[0]] = size
+
+    def parse(self, path: Path) -> dict[str, Any]:
+        cmd = [self.clang, "-std=gnu2x", "-fsyntax-only", "-Wno-everything", "-ferror-limit=0", "-Xclang", "-fdump-record-layouts-complete", "-Xclang", "-ast-dump=json"]
+        cmd += ["-I", str(self.root / "src"), "-I", str(self.root / "src" / "netcode")]
+        for p in self.includes:
+            cmd += ["-I", str((self.root / p).resolve())]
+        for d in self.defines:
+            cmd.append("-D" + d)
+        cmd += self.extra_args
+        try:
+            source_arg = path.relative_to(self.root).as_posix()
+        except ValueError:
+            source_arg = str(path)
+        cmd.append(source_arg)
+        try:
+            proc = subprocess.run(cmd, cwd=self.root, capture_output=True, text=True)
+        except FileNotFoundError as e:
+            raise TranslationError(f"Clang executable not found: {self.clang}") from e
+        if proc.returncode != 0:
+            tail = "\n".join(proc.stderr.splitlines()[-35:])
+            raise TranslationError(f"Clang failed for {path.relative_to(self.root)}:\n{tail}")
+        try:
+            marker = proc.stdout.rfind("\n{\n  \"id\":")
+            if marker >= 0:
+                layout_text = proc.stdout[:marker]
+                ast_text = proc.stdout[marker + 1:]
+            else:
+                layout_text = ""
+                ast_text = proc.stdout
+            if layout_text:
+                self._collect_record_layouts(layout_text)
+            return json.loads(ast_text)
+        except json.JSONDecodeError as e:
+            raise TranslationError(f"Clang returned invalid AST JSON for {path}: {e}") from e
+
+
+class CToLuau:
+    def __init__(self, root: Path, ast: dict[str, Any], source: Path, out_root: Path,
+                 globals_registry: set[str], global_types: dict[str, str], known_functions: set[str],
+                 records: dict[str, Record], strict: bool = False, defined_functions: set[str] | None = None):
+        self.root = root
+        self.ast = ast
+        self.source = source
+        self.out_root = out_root
+        self.globals_registry = globals_registry
+        self.global_types = global_types
+        self.known_functions = known_functions
+        self.defined_functions = defined_functions or set()
+        self.records = records
+        self.record_names = set(records)
+        self.strict = strict
+        self.lines: list[str] = []
+        self.indent = 0
+        self.errors: list[str] = []
+        self.locals: set[str] = set()
+        self.local_types: dict[str, str] = {}
+        self.static_names: set[str] = set()
+        self.current_function = ""
+        self.loop_depth = 0
+        self.switch_depth = 0
+        self.control_stack: list[str] = []
+        self.loop_contexts: list[tuple[str, str | None]] = []
+        self.label_names: set[str] = set()
+        self.boxed_locals: set[str] = set()
+        self.goto_enabled = False
+
+    def emit(self, s: str = "") -> None:
+        self.lines.append("    " * self.indent + s if s else "")
+
+    def block(self):
+        class _Block:
+            def __init__(self, parent): self.p = parent
+            def __enter__(self): self.p.indent += 1
+            def __exit__(self, *exc): self.p.indent -= 1
+        return _Block(self)
+
+    def error(self, node: dict[str, Any], msg: str) -> str:
+        loc = node.get("loc", {})
+        line = loc.get("line", "?")
+        item = f"{self.source.relative_to(self.root)}:{line}: {msg} [{node.get('kind')}]"
+        self.errors.append(item)
+        if self.strict:
+            raise TranslationError(item)
+        self.emit("-- C2LUAU_UNSUPPORTED: " + msg.replace("--", "-") + f" ({line})")
+        return "nil"
+
+    def is_global(self, name: str) -> bool:
+        return name in self.globals_registry and name not in self.locals and name not in self.static_names
+
+    def ident(self, name: str) -> str:
+        if name in self.static_names:
+            return clean_name(name)
+        if name not in self.defined_functions and name.startswith(EXTERNAL_PLATFORM_PREFIXES):
+            return f"platform.compat[{luau_string(name)}]"
+        if self.is_global(name):
+            return "shared." + clean_field(name)
+        if name in self.boxed_locals:
+            return clean_name(name) + ".value"
+        return clean_name(name)
+
+    def is_byte_subscript(self, node: dict[str, Any]) -> bool:
+        kids = children(node)
+        if not kids:
+            return False
+        base = kids[0]
+        bt = c_type(base)
+        if type_is_byte_pointer(bt):
+            return True
+        # C array decays to pointer; also handle typedef'd UINT8 arrays.
+        if type_is_byte_array(bt):
+            return True
+        return False
+
+    def is_record_type(self, t: str) -> bool:
+        base = t.replace("const ", "").replace("volatile ", "").replace("restrict ", "").strip()
+        base = re.sub(r"\[[^]]*\]", "", base).strip()
+        while base.endswith("*"):
+            base = base[:-1].strip()
+        base = re.sub(r"\b(struct|union)\s+", "", base).strip()
+        return base in self.record_names
+
+    def is_record_pointer(self, t: str) -> bool:
+        return t.strip().endswith("*") and self.is_record_type(t)
+
+    def record_base(self, t: str) -> str | None:
+        if not self.is_record_type(t):
+            return None
+        base = t.replace("const ", "").replace("volatile ", "").replace("restrict ", "").strip()
+        base = re.sub(r"\[[^]]*\]", "", base).strip()
+        while base.endswith("*"):
+            base = base[:-1].strip()
+        base = re.sub(r"\b(struct|union)\s+", "", base).strip()
+        return base if base in self.record_names else None
+
+    def allocator_name(self, node: dict[str, Any]) -> str | None:
+        target = strip_implicit(node)
+        found: str | None = None
+        def visit(n: dict[str, Any]):
+            nonlocal found
+            if found is not None:
+                return
+            if n.get("kind") == "CallExpr":
+                kids = children(n)
+                callee = strip_implicit(kids[0]) if kids else {}
+                if callee.get("kind") == "DeclRefExpr":
+                    name = callee.get("referencedDecl", {}).get("name", "")
+                    if name in {"malloc", "calloc", "realloc", "Z_Malloc", "Z_Calloc", "Z_Malloc2", "Z_Calloc2", "Z_MallocAlign", "Z_CallocAlign"}:
+                        found = name
+                        return
+            for child in children(n):
+                visit(child)
+        visit(target)
+        return found
+
+    def record_allocation(self, node: dict[str, Any], typ: str) -> str | None:
+        base = self.record_base(typ)
+        if base and self.allocator_name(node):
+            return f"types.new_{base}()"
+        return None
+
+    def lvalue(self, node: dict[str, Any]) -> str:
+        k = node.get("kind")
+        kids = children(node)
+        if k == "DeclRefExpr":
+            ref = node.get("referencedDecl", {})
+            return self.ident(ref.get("name", node.get("name", "_unknown")))
+        if k in {"MemberExpr"}:
+            base = self.expr(kids[0]) if kids else "nil"
+            bt = c_type(kids[0]).replace("const ", "").strip() if kids else ""
+            if node.get("isArrow") and bt.endswith("*") and not type_is_byte_pointer(bt) and not self.is_record_pointer(bt) and not re.search(r"struct\s+\w+\s*\*", bt):
+                base_node = strip_implicit(kids[0])
+                if base_node.get("kind") == "DeclRefExpr" and base_node.get("referencedDecl", {}).get("name") in self.boxed_locals:
+                    base += ".value"
+            name = clean_field(node.get("name", "field"))
+            return base + ("." + name if not name.startswith("[") else name)
+        if k == "ArraySubscriptExpr" and len(kids) >= 2:
+            if self.is_byte_subscript(node):
+                base = self.expr(kids[0]); idx = self.expr(kids[1])
+                return f"platform.system.ptr_readu8({base}, {idx})"
+            return f"{self.expr(kids[0])}[({self.expr(kids[1])} + 1)]"
+        if k in {"UnaryOperator"} and node.get("opcode") == "*":
+            if not kids: return "nil"
+            ptype = c_type(kids[0]).replace("const ", "").strip()
+            val = self.expr(kids[0])
+            if type_is_byte_pointer(ptype):
+                return f"platform.system.ptr_readu8({val}, 0)"
+            if self.is_record_pointer(ptype) or re.search(r"struct\s+\w+\s*\*", ptype):
+                return val
+            return f"platform.system.deref({val})" if ptype.endswith("*") else val
+        return self.expr(node)
+
+    def expr(self, node: dict[str, Any] | None) -> str:
+        if not node:
+            return "nil"
+        k = node.get("kind", "")
+        kids = children(node)
+        op = node.get("opcode", "")
+        if k in {"ImplicitCastExpr", "ParenExpr", "ExprWithCleanups", "FullExpr", "ConstantExpr", "MaterializeTemporaryExpr", "CXXBindTemporaryExpr", "CXXFunctionalCastExpr", "CStyleCastExpr", "BuiltinBitCastExpr", "CXXStaticCastExpr", "CXXReinterpretCastExpr", "CXXConstCastExpr"}:
+            return self.expr(kids[0]) if kids else "nil"
+        if k == "DeclRefExpr":
+            ref = node.get("referencedDecl", {})
+            name = ref.get("name", node.get("name", "_unknown"))
+            return self.ident(name)
+        if k in {"IntegerLiteral", "CharacterLiteral"}:
+            v = node.get("value", "0")
+            return str(v)
+        if k == "FloatingLiteral":
+            return str(node.get("value", "0.0"))
+        if k == "CXXBoolLiteralExpr":
+            return "true" if node.get("value") else "false"
+        if k == "GNUNullExpr" or (k == "CXXNullPtrLiteralExpr"):
+            return "nil"
+        if k == "StringLiteral":
+            return luau_string(node.get("value", ""))
+        if k == "UnaryOperator" and kids:
+            val = self.expr(kids[0])
+            if op == "&":
+                target = strip_implicit(kids[0])
+                if target.get("kind") == "DeclRefExpr":
+                    ref = target.get("referencedDecl", {})
+                    name = ref.get("name", "value")
+                    if name in self.boxed_locals:
+                        return clean_name(name)
+                if target.get("kind") == "ArraySubscriptExpr" and self.is_byte_subscript(target):
+                    base, index = children(target)[:2]
+                    return f"platform.system.ptr_add({self.expr(base)}, {self.expr(index)})"
+                target_type = c_type(target)
+                # Aggregate objects are native Luau tables; a C pointer is their table identity.
+                if self.is_record_type(target_type):
+                    return self.lvalue(target)
+                # Non-local scalar lvalues use an explicit read/write reference.
+                lv = self.lvalue(target)
+                if lv != val:
+                    return "{ __c2luau_ref = true, get = function() return " + lv + " end, set = function(v) " + lv + " = v end }"
+                return "{ value = " + val + " }"
+            if op == "*":
+                ptype = c_type(kids[0]).replace("const ", "").strip()
+                if type_is_byte_pointer(ptype):
+                    return f"platform.system.ptr_readu8({val}, 0)"
+                if self.is_record_pointer(ptype) or re.search(r"struct\s+\w+\s*\*", ptype):
+                    return val
+                return f"platform.system.deref({val})" if ptype.endswith("*") else val
+            if op == "!":
+                return "(not (" + val + "))"
+            if op == "~":
+                return "bit32.bnot(" + val + ")"
+            if op in {"++", "--"}:
+                lv = self.lvalue(kids[0]); sign = "+" if op == "++" else "-"
+                return f"(function() {lv} = {lv} {sign} 1; return {lv} end)()"
+            if op == "-":
+                return "(-" + val + ")"
+            if op == "+":
+                return val
+            return self.error(node, f"unsupported unary operator {op}")
+        if k in {"BinaryOperator", "CompoundAssignOperator"} and len(kids) >= 2:
+            left, right = kids[0], kids[1]
+            l, r = self.expr(left), self.expr(right)
+            if op == ",":
+                return "(function() " + l + "; return " + r + " end)()"
+            if op in {"=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="}:
+                lv = self.lvalue(left)
+                allocated_record = self.record_allocation(right, c_type(left)) if op == "=" else None
+                if op == "=" and type_is_pointer(c_type(left)) and is_null_pointer_value(right):
+                    r = "nil"
+                left_raw = strip_implicit(left)
+                if left_raw.get("kind") == "ArraySubscriptExpr" and self.is_byte_subscript(left_raw):
+                    base, idx = children(left_raw)[:2]
+                    offset = self.expr(idx)
+                    read = f"platform.system.ptr_readu8({self.expr(base)}, {offset})"
+                    rhs = r if op == "=" else f"({read} {op[:-1]} {r})"
+                    return f"(function() local __c2luau_value = {rhs}; platform.system.ptr_writeu8({self.expr(base)}, {offset}, __c2luau_value); return __c2luau_value end)()"
+                if left_raw.get("kind") == "UnaryOperator" and left_raw.get("opcode") == "*" and children(left_raw) and type_is_byte_pointer(c_type(children(left_raw)[0])):
+                    ptr = self.expr(children(left_raw)[0])
+                    read = f"platform.system.ptr_readu8({ptr}, 0)"
+                    rhs = r if op == "=" else f"({read} {op[:-1]} {r})"
+                    return f"(function() local __c2luau_value = {rhs}; platform.system.ptr_writeu8({ptr}, 0, __c2luau_value); return __c2luau_value end)()"
+                if left_raw.get("kind") == "UnaryOperator" and left_raw.get("opcode") == "*" and children(left_raw) and op in {"=", "+=", "-=", "*=", "/=", "%="}:
+                    ptr = self.expr(children(left_raw)[0])
+                    read = f"platform.system.deref({ptr})"
+                    rhs = r if op == "=" else f"({read} {op[:-1]} {r})"
+                    return f"platform.system.assignDeref({ptr}, {rhs})"
+                if op == "=":
+                    r = allocated_record or r
+                    return f"(function() {lv} = {r}; return {r} end)()"
+                if op in {"&=", "|=", "^=", "<<=", ">>="}:
+                    mapfn = {"&=": "band", "|=": "bor", "^=": "bxor", "<<=": "lshift", ">>=": "arshift"}[op]
+                    if op == ">>=" and ("unsigned" in c_type(left) or c_type(left).startswith(("UINT", "uint"))): mapfn = "rshift"
+                    rhs = f"bit32.{mapfn}({lv}, {r})"
+                else:
+                    rhs = f"({lv} {op[:-1]} {r})"
+                return f"(function() {lv} = {rhs}; return {lv} end)()"
+            left_type = c_type(left)
+            right_type = c_type(right)
+            if type_is_pointer(left_type) and is_null_pointer_value(right):
+                r = "nil"
+            if type_is_pointer(right_type) and is_null_pointer_value(left):
+                l = "nil"
+            if op == "-" and type_is_byte_pointer(left_type) and type_is_byte_pointer(right_type):
+                return f"platform.system.ptr_diff({l}, {r})"
+            if op in {"+", "-"} and type_is_byte_pointer(left_type):
+                delta = r if op == "+" else f"(-{r})"
+                return f"platform.system.ptr_add({l}, {delta})"
+            if op == "+" and type_is_byte_pointer(right_type):
+                return f"platform.system.ptr_add({r}, {l})"
+            if op == "-" and self.is_record_pointer(left_type) and self.is_record_pointer(right_type):
+                return f"platform.system.record_ptr_diff({l}, {r})"
+            if op == "+" and self.is_record_pointer(left_type):
+                return f"platform.system.record_ptr_add({l}, {r})"
+            if op == "+" and self.is_record_pointer(right_type):
+                return f"platform.system.record_ptr_add({r}, {l})"
+            binops = {"+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "&&", "||"}
+            if op in binops:
+                if op in {"==", "!=", "<", "<=", ">", ">="} and type_is_byte_pointer(left_type) and type_is_byte_pointer(right_type):
+                    cmp_name = {"==": "eq", "!=": "ne", "<": "lt", "<=": "le", ">": "gt", ">=": "ge"}[op]
+                    return f"platform.system.ptr_compare({l}, {r}, {luau_string(cmp_name)})"
+                luau_op = "and" if op == "&&" else "or" if op == "||" else "~=" if op == "!=" else op
+                return f"({l} {luau_op} {r})"
+            bitops = {"&": "band", "|": "bor", "^": "bxor", "<<": "lshift", ">>": "arshift"}
+            if op in bitops:
+                bitfn = bitops[op]
+                if op == ">>":
+                    left_type = c_type(left)
+                    bitfn = "rshift" if "unsigned" in left_type or left_type.startswith("UINT") or left_type.startswith("uint") else "arshift"
+                return f"bit32.{bitfn}({l}, {r})"
+            return self.error(node, f"unsupported binary operator {op}")
+        if k == "ConditionalOperator" and len(kids) >= 3:
+            return f"(if {self.expr(kids[0])} then {self.expr(kids[1])} else {self.expr(kids[2])})"
+        if k == "MemberExpr" and kids:
+            base = self.expr(kids[0])
+            name = clean_field(node.get("name", "field"))
+            return base + ("." + name if not name.startswith("[") else name)
+        if k == "ArraySubscriptExpr" and len(kids) >= 2:
+            base, index = kids[0], kids[1]
+            if self.is_byte_subscript(node):
+                return f"platform.system.ptr_readu8({self.expr(base)}, {self.expr(index)})"
+            return f"{self.expr(base)}[({self.expr(index)} + 1)]"
+        if k == "CallExpr" and kids:
+            callee = strip_implicit(kids[0])
+            fn = self.expr(kids[0])
+            args = [
+                ("nil" if type_is_pointer(c_type(x)) and is_null_pointer_value(x) else self.expr(x))
+                for x in kids[1:]
+            ]
+            name = ""
+            if callee.get("kind") == "DeclRefExpr":
+                name = callee.get("referencedDecl", {}).get("name", "")
+            if name in {"FixedMul", "FixedDiv"} and len(args) == 2:
+                return f"platform.system.{ 'fixedMul' if name == 'FixedMul' else 'fixedDiv' }({args[0]}, {args[1]})"
+            if name == "FixedInt" and args:
+                return f"math.floor({args[0]} / 65536)"
+            if name in {"FixedToFloat", "FixedToDouble"} and args:
+                return f"({args[0]} / 65536)"
+            if name in {"FloatToFixed", "DoubleToFixed"} and args:
+                return f"({args[0]} * 65536)"
+            if name in {"malloc", "calloc", "realloc"}:
+                if name == "calloc" and len(args) >= 2:
+                    return f"buffer.create(({args[0]}) * ({args[1]}))"
+                return f"buffer.create({args[0] if args else '0'})"
+            if name in {"free", "Z_Free", "va_start", "va_end", "va_copy"}:
+                return "nil"
+            if name in {"abs", "labs"}:
+                return "math.abs(" + (args[0] if args else "0") + ")"
+            if name in {"sqrt", "sqrtf"}:
+                return "math.sqrt(" + (args[0] if args else "0") + ")"
+            if name in {"sin", "sinf"}:
+                return "math.sin(" + (args[0] if args else "0") + ")"
+            if name in {"cos", "cosf"}:
+                return "math.cos(" + (args[0] if args else "0") + ")"
+            if name in {"memset", "memcpy", "memcmp"}:
+                return f"platform.system.{name}({', '.join(args)})"
+            if name not in self.defined_functions and name.startswith(EXTERNAL_PLATFORM_PREFIXES):
+                return f"platform.compat[{luau_string(name)}]({', '.join(args)})"
+            if name in self.known_functions and name not in self.static_names:
+                # Always go through the shared trampoline so cross-module definition order is safe.
+                return f"shared.{clean_field(name)}({', '.join(args)})"
+            return f"{fn}({', '.join(args)})"
+        if k in {"UnaryExprOrTypeTraitExpr"}:
+            name = node.get("name")
+            if name == "sizeof":
+                t = node.get("argType", {}).get("qualType", "")
+                if not t and kids:
+                    t = c_type(kids[0])
+                return f"platform.system.sizeof({luau_string(t)})"
+            return self.error(node, f"unsupported unary type trait {name}")
+        if k == "InitListExpr":
+            raw_type = c_type(node).replace("const ", "").strip()
+            is_array = "[" in raw_type and "]" in raw_type
+            record_type = re.sub(r"\[[^]]*\]", "", raw_type).replace("struct ", "").replace("union ", "").strip()
+            rec = self.records.get(record_type) if not is_array else None
+            if rec and not rec.union:
+                entries = []
+                field_names = [x[0] for x in rec.fields]
+                for i, child in enumerate(kids):
+                    if child.get("kind") == "DesignatedInitExpr":
+                        dkids = children(child)
+                        field = next((z.get("name") for z in child.get("inner", []) if z.get("kind") == "FieldDecl"), None)
+                        value_node = dkids[-1] if dkids else child
+                        fname = field or (field_names[i] if i < len(field_names) else f"_field{i+1}")
+                    else:
+                        value_node = child
+                        fname = field_names[i] if i < len(field_names) else f"_field{i+1}"
+                    entries.append(f"{clean_field(fname)} = {self.expr(value_node)}")
+                return "{ " + ", ".join(entries) + " }"
+            if rec and rec.union:
+                if kids:
+                    field = rec.fields[0][0]
+                    return "{ " + clean_name(field) + " = " + self.expr(kids[0]) + " }"
+                return "{}"
+            values = [self.expr(x) for x in kids]
+            return "{" + ", ".join(values) + "}"
+        if k == "CompoundLiteralExpr" and kids:
+            return self.expr(kids[0])
+        if k == "VAArgExpr":
+            return "(function() __c2luau_va_index += 1; return select(__c2luau_va_index, ...) end)()"
+        if k == "StmtExpr":
+            return self.error(node, "GNU statement expression requires a dedicated lowering")
+        if k == "GNUNullExpr":
+            return "nil"
+        if k == "ImplicitValueInitExpr":
+            return "nil"
+        if k in {"Expr", "ConstantExpr"} and kids:
+            return self.expr(kids[0])
+        return self.error(node, f"unsupported expression node {k}")
+
+    def decl_stmt(self, node: dict[str, Any]) -> None:
+        for d in children(node):
+            if d.get("kind") != "VarDecl":
+                self.error(d, "non-variable declaration in local declaration statement")
+                continue
+            name = d.get("name", "_local")
+            t = c_type(d)
+            self.locals.add(name)
+            self.local_types[name] = t
+            init_nodes = [x for x in children(d) if x.get("kind") not in {"FullComment", "AnnotateAttr"}]
+            init_node = init_nodes[-1] if init_nodes else None
+            alloc_init = self.record_allocation(init_node, t) if init_node else None
+            if type_is_byte_array(t) and init_node and init_node.get("kind") == "InitListExpr":
+                size = byte_array_size(t) or len(children(init_node))
+                init = f"buffer.create({size})"
+                self.emit(f"local {clean_name(name)} = {init}")
+                offset = 0
+                for item in children(init_node):
+                    if item.get("kind") not in {"ImplicitValueInitExpr"}:
+                        self.emit(f"buffer.writeu8({clean_name(name)}, {offset}, {self.expr(item)})")
+                    offset += 1
+                continue
+            init = alloc_init or (self.expr(init_node) if init_node else self.default_for_type(t))
+            if name in self.boxed_locals:
+                init = "{ value = " + init + " }"
+            self.emit(f"local {clean_name(name)} = {init}")
+
+    def default_for_type(self, t: str) -> str:
+        base = re.sub(r"\b(const|volatile|struct|union)\b", "", t).replace("*", " ").strip()
+        base = re.sub(r"\[[^]]*\]", "", base).strip()
+        if base in self.record_names and not t.strip().endswith("*") and "[" not in t:
+            return f"types.new_{base}()"
+        return default_value(t)
+
+    def collect_labels(self, node: dict[str, Any]) -> set[str]:
+        out: set[str] = set()
+        def visit(n: dict[str, Any]):
+            if n.get("kind") == "LabelStmt" and n.get("name"):
+                out.add(n["name"])
+            for c in children(n): visit(c)
+        visit(node)
+        return out
+
+    def collect_address_taken(self, node: dict[str, Any]) -> None:
+        if node.get("kind") == "UnaryOperator" and node.get("opcode") == "&":
+            kids = children(node)
+            if kids:
+                target = strip_implicit(kids[0])
+                if target.get("kind") == "DeclRefExpr":
+                    name = target.get("referencedDecl", {}).get("name")
+                    if name: self.boxed_locals.add(name)
+        for child in children(node): self.collect_address_taken(child)
+
+    def stmt(self, node: dict[str, Any]) -> None:
+        k = node.get("kind", "")
+        if self.goto_enabled and k != "LabelStmt":
+            self.emit("if __goto_label == nil then")
+            with self.block():
+                self._stmt_raw(node)
+            self.emit("end")
+            return
+        self._stmt_raw(node)
+
+    def _stmt_raw(self, node: dict[str, Any]) -> None:
+        k = node.get("kind", "")
+        op = node.get("opcode", "")
+        kids = children(node)
+        if k == "CompoundStmt":
+            for x in kids: self.stmt(x)
+        elif k == "DeclStmt":
+            self.decl_stmt(node)
+        elif k == "ReturnStmt":
+            if kids and self.current_return_type:
+                value = self.record_allocation(kids[0], self.current_return_type) or self.expr(kids[0])
+                self.emit("return " + value)
+            else:
+                self.emit("return" + (" " + self.expr(kids[0]) if kids else ""))
+        elif k == "IfStmt":
+            # Clang AST layout is [init?][condition][then][else?]. Use hasElse and hasInit flags.
+            offset = 1 if node.get("hasInit") else 0
+            if node.get("hasVar"):
+                offset += 1
+            cond = kids[offset] if len(kids) > offset else None
+            then = kids[offset + 1] if len(kids) > offset + 1 else None
+            other = kids[offset + 2] if len(kids) > offset + 2 else None
+            self.emit("if " + self.expr(cond) + " then")
+            with self.block():
+                if then: self.stmt(then)
+            if other:
+                self.emit("else")
+                with self.block(): self.stmt(other)
+            self.emit("end")
+        elif k in {"WhileStmt", "DoStmt"}:
+            if k == "WhileStmt":
+                cond = kids[0] if kids else None; body = kids[1] if len(kids) > 1 else None
+                cond_text = self.expr(cond)
+                if self.goto_enabled: cond_text = f"({cond_text}) and (__goto_label == nil)"
+                self.emit("while " + cond_text + " do")
+                with self.block():
+                    self.loop_depth += 1
+                    self.control_stack.append("loop")
+                    self.loop_contexts.append(("while", None))
+                    if body: self.stmt(body)
+                    self.loop_contexts.pop()
+                    self.control_stack.pop()
+                    self.loop_depth -= 1
+                self.emit("end")
+            else:
+                body = kids[0] if kids else None; cond = kids[1] if len(kids) > 1 else None
+                self.emit("repeat")
+                with self.block():
+                    self.control_stack.append("loop")
+                    self.loop_contexts.append(("do", None))
+                    if body: self.stmt(body)
+                    self.loop_contexts.pop()
+                    self.control_stack.pop()
+                until_text = self.expr(cond)
+                if self.goto_enabled: until_text = f"({until_text}) or (__goto_label ~= nil)"
+                self.emit("until " + until_text)
+        elif k == "ForStmt":
+            # Clang includes empty placeholder nodes in the 4-slot for statement tuple.
+            slots = kids + [{"kind": "NullStmt"}] * (4 - len(kids))
+            init, condvar, cond, inc = slots[:4]
+            if init.get("kind") == "DeclStmt":
+                self.decl_stmt(init)
+            elif init.get("kind") != "NullStmt":
+                self.emit(self.expr(init))
+            cond_text = self.expr(cond) if cond.get("kind") != "NullStmt" else "true"
+            if self.goto_enabled: cond_text = f"({cond_text}) and (__goto_label == nil)"
+            inc_text = self.expr(inc) if inc.get("kind") != "NullStmt" else None
+            self.emit("while " + cond_text + " do")
+            with self.block():
+                self.loop_depth += 1
+                self.control_stack.append("loop")
+                self.loop_contexts.append(("for", inc_text))
+                body = slots[4] if len(slots) > 4 else None
+                if body: self.stmt(body)
+                self.loop_contexts.pop()
+                self.control_stack.pop()
+                if inc_text is not None: self.emit(inc_text)
+                self.loop_depth -= 1
+            self.emit("end")
+        elif k == "SwitchStmt":
+            self.switch_depth += 1
+            if not kids:
+                self.error(node, "switch has no condition")
+            else:
+                expr = self.expr(kids[0])
+                self.emit("do")
+                with self.block():
+                    self.emit("local __switch_value = " + expr)
+                    if len(kids) > 1:
+                        self.control_stack.append("switch")
+                        self.switch_cases(kids[1])
+                        self.control_stack.pop()
+                    self.emit("__switch_done = true")
+                self.emit("end")
+            self.switch_depth -= 1
+        elif k in {"CaseStmt", "DefaultStmt"}:
+            self.error(node, "case/default encountered outside switch lowering")
+        elif k == "BreakStmt":
+            if self.control_stack and self.control_stack[-1] == "switch":
+                self.emit("__switch_done = true")
+            elif self.control_stack and self.control_stack[-1] == "loop":
+                self.emit("break")
+            else:
+                self.error(node, "break outside supported loop/switch")
+        elif k == "ContinueStmt":
+            if self.loop_contexts and self.loop_contexts[-1][0] == "for" and self.loop_contexts[-1][1]:
+                self.emit(self.loop_contexts[-1][1])
+            self.emit("continue")
+        elif k == "NullStmt":
+            pass
+        elif k == "LabelStmt":
+            label = node.get("name", "_unknown_label")
+            self.emit(f"if __goto_label == {luau_string(label)} then __goto_label = nil end")
+            if kids: self.stmt(kids[-1])
+        elif k == "GotoStmt":
+            target = node.get("targetLabelDecl", {}).get("name") or node.get("name") or "_unknown_label"
+            self.emit(f"__goto_label = {luau_string(target)}")
+        elif k == "IndirectGotoStmt":
+            self.error(node, "computed goto is unsupported")
+        elif k == "ParenExpr":
+            if kids: self.stmt(kids[0])
+        elif k in {"BinaryOperator", "CompoundAssignOperator"} and len(kids) >= 2 and op in {"=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="}:
+            lv = self.lvalue(kids[0]); rhs = self.expr(kids[1])
+            left_node = strip_implicit(kids[0])
+            left_type = c_type(kids[0])
+            if op == "=":
+                rhs = self.record_allocation(kids[1], left_type) or rhs
+            if op == "=" and type_is_pointer(left_type) and is_null_pointer_value(kids[1]):
+                rhs = "nil"
+            if left_node.get("kind") == "ArraySubscriptExpr" and self.is_byte_subscript(left_node):
+                b, idx = children(left_node)[:2]
+                offset = self.expr(idx)
+                if op != "=":
+                    read = f"platform.system.ptr_readu8({self.expr(b)}, {offset})"
+                    if op in {"&=", "|=", "^=", "<<=", ">>=", "&=", "|=", "^="}:
+                        fn = {"&=": "band", "|=": "bor", "^=": "bxor", "<<=": "lshift", ">>=": "arshift"}[op]
+                        rhs = f"bit32.{fn}({read}, {rhs})"
+                    else:
+                        rhs = f"({read} {op[:-1]} {rhs})"
+                self.emit(f"platform.system.ptr_writeu8({self.expr(b)}, {offset}, {rhs})")
+                return
+            if left_node.get("kind") == "UnaryOperator" and left_node.get("opcode") == "*" and children(left_node):
+                ptr_node = children(left_node)[0]
+                ptr = self.expr(ptr_node)
+                if type_is_byte_pointer(c_type(ptr_node)):
+                    if op != "=":
+                        read = f"platform.system.ptr_readu8({ptr}, 0)"
+                        if op in {"&=", "|=", "^=", "<<=", ">>="}:
+                            fn = {"&=": "band", "|=": "bor", "^=": "bxor", "<<=": "lshift", ">>=": "arshift"}[op]
+                            rhs = f"bit32.{fn}({read}, {rhs})"
+                        else:
+                            rhs = f"({read} {op[:-1]} {rhs})"
+                    self.emit(f"platform.system.ptr_writeu8({ptr}, 0, {rhs})")
+                    return
+                if op == "=":
+                    self.emit(f"platform.system.assignDeref({ptr}, {rhs})")
+                    return
+            elif op in {"+=", "-="} and type_is_byte_pointer(left_type):
+                delta = rhs if op == "+=" else f"(-{rhs})"
+                rhs = f"platform.system.ptr_add({lv}, {delta})"
+            elif op != "=":
+                if op in {"&=", "|=", "^=", "<<=", ">>="}:
+                    fn = {"&=": "band", "|=": "bor", "^=": "bxor", "<<=": "lshift", ">>=": "arshift"}[op]
+                    if op == ">>=" and ("unsigned" in left_type or left_type.startswith(("UINT", "uint"))): fn = "rshift"
+                    rhs = f"bit32.{fn}({lv}, {rhs})"
+                else:
+                    rhs = f"{lv} {op[:-1]} {rhs}"
+            self.emit(f"{lv} = {rhs}")
+        elif k in {"AttributedStmt", "CapturedStmt"} and kids:
+            self.stmt(kids[-1])
+        elif k == "IndirectFieldDecl":
+            pass
+        elif k in {"CallExpr", "UnaryOperator", "ConditionalOperator", "CStyleCastExpr", "ArraySubscriptExpr", "MemberExpr", "DeclRefExpr", "IntegerLiteral", "FloatingLiteral", "CharacterLiteral", "StringLiteral", "VAArgExpr", "BinaryOperator", "CompoundAssignOperator", "CXXBoolLiteralExpr", "GNUNullExpr"}:
+            # C expression statement (e.g. function call, ++i, or comma expression).
+            self.emit(self.expr(node))
+        else:
+            self.error(node, f"unsupported statement node {k}")
+
+    def switch_cases(self, body: dict[str, Any]) -> None:
+        """Lower ordered case groups while preserving C fallthrough and default selection."""
+        nodes = children(body) if body.get("kind") == "CompoundStmt" else [body]
+        groups: list[dict[str, Any]] = []
+        current: dict[str, Any] | None = None
+        for item in nodes:
+            kind = item.get("kind")
+            if kind in {"CaseStmt", "DefaultStmt"}:
+                labels: list[str | None] = []
+                cursor = item
+                while cursor.get("kind") in {"CaseStmt", "DefaultStmt"}:
+                    ckids = children(cursor)
+                    if cursor.get("kind") == "CaseStmt":
+                        labels.append(self.expr(ckids[0]) if ckids else "0")
+                    else:
+                        labels.append(None)
+                    if len(ckids) >= 2 and ckids[-1].get("kind") in {"CaseStmt", "DefaultStmt"}:
+                        cursor = ckids[-1]
+                    else:
+                        body_node = ckids[-1] if ckids else None
+                        break
+                else:
+                    body_node = None
+                current = {"labels": labels, "body": []}
+                groups.append(current)
+                if body_node is not None:
+                    current["body"].append(body_node)
+            elif current is not None:
+                current["body"].append(item)
+            else:
+                self.stmt(item)
+
+        self.emit("local __switch_entry = nil")
+        default_entry = None
+        for i, group in enumerate(groups, 1):
+            cases = [x for x in group["labels"] if x is not None]
+            if any(x is None for x in group["labels"]):
+                default_entry = i
+            if cases:
+                cond = " or ".join(f"(__switch_value == {x})" for x in cases)
+                self.emit(f"if __switch_entry == nil and ({cond}) then __switch_entry = {i} end")
+        if default_entry is not None:
+            self.emit(f"if __switch_entry == nil then __switch_entry = {default_entry} end")
+        self.emit("local __switch_active = false")
+        self.emit("local __switch_done = false")
+        for i, group in enumerate(groups, 1):
+            self.emit(f"if __switch_entry == {i} then __switch_active = true end")
+            self.emit("if __switch_active and not __switch_done then")
+            with self.block():
+                self.control_stack.append("switch")
+                for st in group["body"]:
+                    self.emit("if not __switch_done then")
+                    with self.block():
+                        self.stmt(st)
+                    self.emit("end")
+                self.control_stack.pop()
+            self.emit("end")
+
+    def function(self, node: dict[str, Any]) -> None:
+        name = node.get("name")
+        if not name: return
+        self.current_function = name
+        self.current_return_type = c_type(node).split("(", 1)[0].strip()
+        self.locals = set()
+        self.local_types = {}
+        self.boxed_locals = set()
+        params = [x for x in children(node) if x.get("kind") == "ParmVarDecl"]
+        body = next((x for x in children(node) if x.get("kind") == "CompoundStmt"), None)
+        if not body: return
+        self.collect_address_taken(body)
+        labels = self.collect_labels(body)
+        self.goto_enabled = bool(labels)
+        storage = node.get("storageClass", "")
+        if name in {"FixedMul", "FixedDiv"}:
+            helper = "fixedMul" if name == "FixedMul" else "fixedDiv"
+            self.emit(f"shared.__impl_{name} = platform.system.{helper}")
+            self.emit()
+            return
+        if storage == "static":
+            self.static_names.add(name)
+            target = clean_name(name)
+        else:
+            target = "shared.__impl_" + clean_name(name)
+        args: list[str] = []
+        variadic = bool(node.get("variadic")) or "..." in c_type(node)
+        for p in params:
+            p_name = p.get("name") or f"_arg{len(args)+1}"
+            args.append(clean_name(p_name))
+            self.locals.add(p_name)
+            self.local_types[p_name] = c_type(p)
+        if variadic:
+            args.append("...")
+        if storage == "static":
+            self.emit(f"{target} = function({', '.join(args)})")
+        else:
+            self.emit(f"{target} = function({', '.join(args)})")
+        with self.block():
+            if self.goto_enabled:
+                self.emit("local __goto_label = nil")
+            if variadic:
+                self.emit("local __c2luau_va_index = 0")
+            for p in params:
+                pname = p.get("name") or ""
+                if pname in self.boxed_locals:
+                    self.emit(f"local {clean_name(pname)} = {{ value = {clean_name(pname)} }}")
+            self.stmt(body)
+        self.emit("end")
+        self.emit()
+
+    def global_decl(self, node: dict[str, Any]) -> None:
+        name = node.get("name")
+        if not name: return
+        storage = node.get("storageClass", "")
+        is_extern_only = storage == "extern" and not any(x.get("kind") not in {"FullComment", "AnnotateAttr"} for x in children(node))
+        if is_extern_only: return
+        if storage == "static":
+            self.static_names.add(name)
+            target = clean_name(name)
+        else:
+            target = "shared." + clean_field(name)
+        init_nodes = [x for x in children(node) if x.get("kind") not in {"FullComment", "AnnotateAttr"}]
+        init_node = init_nodes[-1] if init_nodes else None
+        typ = c_type(node)
+        alloc_init = self.record_allocation(init_node, typ) if init_node else None
+        if type_is_byte_array(typ) and init_node and init_node.get("kind") == "InitListExpr":
+            size = byte_array_size(typ) or len(children(init_node))
+            self.emit(f"{target} = buffer.create({size})")
+            offset = 0
+            for item in children(init_node):
+                if item.get("kind") != "ImplicitValueInitExpr":
+                    self.emit(f"buffer.writeu8({target}, {offset}, {self.expr(item)})")
+                offset += 1
+            return
+        if init_node:
+            init = alloc_init or self.expr(init_node)
+        else:
+            init = self.default_for_type(typ)
+        self.emit(f"{target} = {init}")
+
+    def generate(self) -> tuple[str, list[str]]:
+        self.emit("--!optimize 2")
+        self.emit("-- Generated by tools/c2luau; source names retained from SRB2.")
+        rel_parent = self.source.relative_to(self.root).parent
+        depth = len(rel_parent.parts) + 1
+        parent_expr = "script.Parent"
+        for _ in range(depth - 1): parent_expr += ".Parent"
+        self.emit(f"local shared = require({parent_expr}.shared_registry)")
+        self.emit(f"local platform = require({parent_expr}.platform)")
+        self.emit(f"local types = require({parent_expr}.types)")
+        self.emit()
+        # Walk top-level AST in lexical file scope order; included header prototypes are omitted.
+        target_abs = self.source.resolve()
+        # Clang omits repeated file fields for declarations in the main input;
+        # the translation unit's source is therefore the initial file context.
+        current_file = target_abs
+        decls: list[dict[str, Any]] = []
+        for n in children(self.ast):
+            if n.get("kind") not in {"FunctionDecl", "VarDecl"}:
+                continue
+            explicit = node_file(n)
+            if explicit:
+                candidate = Path(explicit)
+                if not candidate.is_absolute(): candidate = (self.root / candidate).resolve()
+                current_file = candidate
+            has_body = n.get("kind") == "FunctionDecl" and any(x.get("kind") == "CompoundStmt" for x in children(n))
+            in_project_header = bool(current_file and current_file != target_abs and (self.root / "src").resolve() in current_file.parents)
+            if current_file == target_abs:
+                if has_body:
+                    decls.append(n)
+                elif n.get("kind") == "VarDecl":
+                    decls.append(n)
+            elif in_project_header and has_body and n.get("storageClass") == "static":
+                # Emit header-local static helpers in each translation unit that uses them.
+                decls.append(n)
+        # Declare translation-unit-local functions before any body, including forward calls.
+        funcs = [n for n in decls if n.get("kind") == "FunctionDecl"]
+        static_funcs = [n.get("name") for n in funcs if n.get("storageClass") == "static" and n.get("name")]
+        for name in static_funcs:
+            self.static_names.add(name)
+        for name in static_funcs:
+            self.emit(f"local {clean_name(name)}")
+        if static_funcs: self.emit()
+        # Emit all globals before function definitions so C globals are available at load.
+        globals_ = [n for n in decls if n.get("kind") == "VarDecl"]
+        static_globals = [n.get("name") for n in globals_ if n.get("storageClass") == "static" and n.get("name")]
+        for name in static_globals:
+            self.static_names.add(name)
+        for name in static_globals:
+            self.emit(f"local {clean_name(name)}")
+        if static_globals:
+            self.emit()
+        for n in globals_:
+            self.global_decl(n)
+        if globals_: self.emit()
+        for n in funcs:
+            self.function(n)
+        if self.errors:
+            self.emit()
+            self.emit("-- Translation diagnostics:")
+            for e in self.errors:
+                self.emit("-- " + e.replace("\n", " "))
+        return "\n".join(self.lines).rstrip() + "\n", self.errors
+
+
+def collect_records_and_symbols(root: Path, asts: list[tuple[Path, dict[str, Any]]]) -> tuple[dict[str, Record], set[str], dict[str, str], set[str]]:
+    records: dict[str, Record] = {}
+    globals_: set[str] = set()
+    global_types: dict[str, str] = {}
+    funcs: set[str] = set()
+    src_root = (root / "src").resolve()
+    record_ids_by_source: dict[Path, dict[str, Record]] = {}
+    for source, ast in asts:
+        current_file: Path | None = source.resolve()
+        record_ids: dict[str, Record] = {}
+        for n in children(ast):
+            explicit = node_file(n)
+            if explicit:
+                p = Path(explicit)
+                if not p.is_absolute(): p = (root / p).resolve()
+                current_file = p
+            # Collect enum constants so identifiers survive as concrete Luau globals.
+            if n.get("kind") == "EnumDecl" and current_file and (current_file == source.resolve() or src_root in current_file.parents):
+                previous = -1
+                for item in children(n):
+                    if item.get("kind") != "EnumConstantDecl" or not item.get("name"):
+                        continue
+                    explicit_value = None
+                    for sub in children(item):
+                        if "value" in sub:
+                            try: explicit_value = int(str(sub["value"]), 0)
+                            except ValueError: pass
+                            break
+                    value = explicit_value if explicit_value is not None else previous + 1
+                    previous = value
+                    globals_.add(item["name"])
+                    global_types[item["name"]] = "@enum:" + str(value)
+            # Collect complete records/typedefs from project headers and source declarations.
+            if n.get("kind") == "RecordDecl" and n.get("completeDefinition"):
+                if current_file and (current_file == source.resolve() or src_root in current_file.parents):
+                    tag = n.get("name")
+                    fields = []
+                    for f in children(n):
+                        if f.get("kind") == "FieldDecl":
+                            fname = f.get("name") or f"_field{len(fields)+1}"
+                            fields.append((fname, c_type(f)))
+                    if fields:
+                        loc = n.get("loc", {})
+                        rec = Record(tag or "", fields, n.get("tagUsed") == "union",
+                                     str(current_file.relative_to(root).as_posix()), loc.get("line"), tag)
+                        record_ids[n.get("id", "")] = rec
+                        if tag:
+                            records[tag] = rec
+            if current_file == source.resolve():
+                if n.get("kind") == "FunctionDecl" and n.get("name") and n.get("storageClass") != "static":
+                    funcs.add(n["name"])
+                elif n.get("kind") == "VarDecl" and n.get("name"):
+                    globals_.add(n["name"])
+                    global_types[n["name"]] = c_type(n)
+            # Include extern declarations visible via project headers in the registry.
+            elif current_file and src_root in current_file.parents:
+                if n.get("kind") == "VarDecl" and n.get("storageClass") == "extern" and n.get("name"):
+                    globals_.add(n["name"])
+                    global_types.setdefault(n["name"], c_type(n))
+                elif n.get("kind") == "FunctionDecl" and n.get("name") and n.get("storageClass") != "static":
+                    funcs.add(n["name"])
+        record_ids_by_source[source.resolve()] = record_ids
+    # Typedef aliases of named or anonymous records receive matching Luau types.
+    aliases: list[tuple[str, str]] = []
+    for source, ast in asts:
+        current_file: Path | None = source.resolve()
+        record_ids = record_ids_by_source.get(source.resolve(), {})
+        for n in children(ast):
+            explicit = node_file(n)
+            if explicit:
+                p = Path(explicit)
+                if not p.is_absolute(): p = (root / p).resolve()
+                current_file = p
+            if n.get("kind") == "TypedefDecl" and n.get("name") and current_file and (current_file == source.resolve() or src_root in current_file.parents):
+                t = c_type(n)
+                owned = None
+                for item in n.get("inner", []):
+                    if isinstance(item, dict) and item.get("ownedTagDecl", {}).get("id"):
+                        owned = item["ownedTagDecl"]["id"]
+                        break
+                if owned and owned in record_ids:
+                    anonymous = record_ids[owned]
+                    aliases.append((n["name"], anonymous.name))
+                    if n["name"] not in records:
+                        records[n["name"]] = Record(n["name"], anonymous.fields, anonymous.union,
+                                                         anonymous.source_file, anonymous.source_line, anonymous.layout_tag)
+                else:
+                    m = re.search(r"\b(?:struct|union)\s+(\w+)", t)
+                    if m and m.group(1) in records:
+                        aliases.append((n["name"], m.group(1)))
+    for alias, tag in aliases:
+        if alias not in records:
+            rec = records[tag]
+            records[alias] = Record(alias, rec.fields, rec.union, rec.source_file, rec.source_line, rec.layout_tag or rec.name)
+    return records, globals_, global_types, funcs
+
+
+def write_types(out_root: Path, records: dict[str, Record]) -> None:
+    lines = ["--!optimize 2", "-- Generated SRB2 C record types."]
+    for rec in sorted(records.values(), key=lambda r: r.name):
+        lines.append(f"export type {clean_name(rec.name)} = {{")
+        for fname, typ in rec.fields:
+            lines.append(f"    {clean_field(fname)}: {luau_type(typ)},")
+        lines.append("}")
+        lines.append("")
+        lines.append(f"local function new_{rec.name}(): {clean_name(rec.name)}")
+        lines.append("    return {")
+        for fname, typ in rec.fields:
+            lines.append(f"        {clean_field(fname)} = {default_value(typ)},")
+        lines.append("    }")
+        lines.append("end")
+        lines.append(f"return table.freeze({{ new_{rec.name} = new_{rec.name} }})")
+        lines.append("")
+    # Expose constructors under module table to avoid multiple returns/require call ambiguity.
+    if records:
+        lines = ["--!optimize 2", "-- Generated SRB2 C record types."]
+        for rec in sorted(records.values(), key=lambda r: r.name):
+            lines.append(f"export type {clean_name(rec.name)} = {{")
+            for fname, typ in rec.fields:
+                lines.append(f"    {clean_field(fname)}: {luau_type(typ)},")
+            lines.append("}")
+            lines.append("")
+        lines.append("local constructors = {}")
+        for rec in sorted(records.values(), key=lambda r: r.name):
+            lines.append(f"function constructors.new_{rec.name}(): {clean_name(rec.name)}")
+            lines.append("    return {")
+            for fname, typ in rec.fields:
+                base = re.sub(r"\b(const|volatile|struct|union)\b", "", typ).replace("*", " ").strip()
+                base = re.sub(r"\[[^]]*\]", "", base).strip()
+                init = f"constructors.new_{base}()" if base in records and not typ.strip().endswith("*") and "[" not in typ else default_value(typ)
+                lines.append(f"        {clean_field(fname)} = {init},")
+            lines.append("    }")
+            lines.append("end")
+        lines.append("return table.freeze(constructors)")
+    (out_root / "types.luau").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def write_registry(out_root: Path, names: set[str], types: dict[str, str]) -> None:
+    lines = ["--!optimize 2", "-- Shared C translation-unit symbol registry.", "local shared = {}"]
+    for n in sorted(names):
+        if n.startswith("__"):
+            continue
+        if n in types:
+            if types[n].startswith("@enum:"):
+                lines.append(f"shared.{clean_field(n)} = {types[n].split(':', 1)[1]}")
+            else:
+                lines.append(f"shared.{clean_field(n)} = {default_value(types[n])}")
+        else:
+            lines.append(f"shared.{clean_field(n)} = function(...) local f = shared.__impl_{clean_name(n)}; if f == nil then error({luau_string('C function not initialized: ' + n)}) end; return f(...) end")
+            lines.append(f"shared.__impl_{clean_name(n)} = nil")
+    lines.append("return shared")
+    (out_root / "shared_registry.luau").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def write_platform(out_root: Path, records: dict[str, Record] | None = None, frontend: ClangFrontend | None = None) -> None:
+    p = out_root / "platform"
+    p.mkdir(parents=True, exist_ok=True)
+    (p / "init.luau").write_text('''--!optimize 2
+-- Roblox platform adapter root. Replace the marked adapters with project services.
+return table.freeze({
+    video = require(script.video),
+    input = require(script.input),
+    audio = require(script.audio),
+    wad = require(script.wad),
+    system = require(script.system),
+    compat = require(script.compat),
+})
+''', encoding="utf-8")
+    (p / "video.luau").write_text('''--!optimize 2
+-- ROBLOX ADAPTER: SRB2 indexed 8-bit framebuffer -> EditableImage RGBA8.
+local Video = {}
+local sharedState: any = nil
+local editableImage: EditableImage? = nil
+local paletteBuffer: buffer? = nil
+Video.width = 320
+Video.height = 200
+Video.screenCount = 5
+function Video.createScreen(width: number?, height: number?): buffer
+    local w = width or Video.width
+    local h = height or Video.height
+    return buffer.create(w * h)
+end
+function Video.configure(shared: any)
+    sharedState = shared
+end
+function Video.bind(image: EditableImage, palette: buffer?)
+    editableImage = image
+    paletteBuffer = palette or paletteBuffer
+end
+function Video.setPalette(palette: any)
+    if typeof(palette) == "buffer" then
+        paletteBuffer = palette
+        return
+    end
+    assert(type(palette) == "table", "Palette must be a buffer or 256-entry RGBA table")
+    local out = buffer.create(256 * 4)
+    for i = 1, 256 do
+        local entry = palette[i]
+        local color = if type(entry) == "table" then entry.s else nil
+        if type(entry) == "table" and type(entry.rgba) == "number" then
+            local rgba = entry.rgba
+            local at = (i - 1) * 4
+            buffer.writeu8(out, at, bit32.band(rgba, 255))
+            buffer.writeu8(out, at + 1, bit32.band(bit32.rshift(rgba, 8), 255))
+            buffer.writeu8(out, at + 2, bit32.band(bit32.rshift(rgba, 16), 255))
+            buffer.writeu8(out, at + 3, bit32.band(bit32.rshift(rgba, 24), 255))
+        elseif type(color) == "table" then
+            local at = (i - 1) * 4
+            buffer.writeu8(out, at, color.red or 0)
+            buffer.writeu8(out, at + 1, color.green or 0)
+            buffer.writeu8(out, at + 2, color.blue or 0)
+            buffer.writeu8(out, at + 3, color.alpha or 255)
+        else
+            error("Palette entry " .. i .. " has no rgba or s color data")
+        end
+    end
+    paletteBuffer = out
+end
+local function ptrParts(pointer: any)
+    if typeof(pointer) == "buffer" then return pointer, 0 end
+    if type(pointer) == "table" and typeof(pointer.buf) == "buffer" and type(pointer.off) == "number" then
+        return pointer.buf, pointer.off
+    end
+    return nil, 0
+end
+function Video.attachScreens(shared: any, count: number?, width: number?, height: number?)
+    local w = width or (shared.vid and shared.vid.width > 0 and shared.vid.width) or Video.width
+    local h = height or (shared.vid and shared.vid.height > 0 and shared.vid.height) or Video.height
+    local screenCount = count or Video.screenCount
+    shared.screens = shared.screens or {}
+    if shared.vid then
+        local bpp = if shared.vid.bpp and shared.vid.bpp > 0 then shared.vid.bpp else 1
+        shared.vid.width = if shared.vid.width and shared.vid.width > 0 then shared.vid.width else w
+        shared.vid.height = if shared.vid.height and shared.vid.height > 0 then shared.vid.height else h
+        shared.vid.bpp = bpp
+        shared.vid.rowbytes = if shared.vid.rowbytes and shared.vid.rowbytes > 0 then shared.vid.rowbytes else w * bpp
+        if shared.vid.buffer == nil then
+            shared.vid.buffer = buffer.create(shared.vid.rowbytes * h * screenCount)
+        end
+    end
+    for i = 1, screenCount do
+        if typeof(shared.screens[i]) ~= "buffer" and type(shared.screens[i]) ~= "table" then
+            shared.screens[i] = Video.createScreen(w, h)
+        elseif typeof(shared.screens[i]) == "buffer" and buffer.len(shared.screens[i]) < w * h then
+            shared.screens[i] = Video.createScreen(w, h)
+        end
+    end
+end
+function Video.blitRGBA(editableImage: EditableImage, pixels: buffer, width: number?, height: number?, sourceOffset: number?, stride: number?)
+    local w = width or Video.width
+    local h = height or Video.height
+    local offset = sourceOffset or 0
+    local rowStride = stride or (w * 4)
+    local out = buffer.create(w * h * 4)
+    for y = 0, h - 1 do
+        buffer.copy(out, y * w * 4, pixels, offset + y * rowStride, w * 4)
+    end
+    editableImage:WritePixelsBuffer(Vector2.zero, Vector2.new(w, h), out)
+end
+function Video.present()
+    if editableImage == nil or sharedState == nil then return end
+    local pointer = sharedState.screens and sharedState.screens[1]
+    local source, sourceOffset = ptrParts(pointer)
+    if source == nil then return end
+    local width = sharedState.vid and sharedState.vid.width or Video.width
+    local height = sharedState.vid and sharedState.vid.height or Video.height
+    local bpp = sharedState.vid and sharedState.vid.bpp or 1
+    local stride = sharedState.vid and sharedState.vid.rowbytes or (width * bpp)
+    if bpp == 1 and paletteBuffer ~= nil then
+        Video.blitIndexed(editableImage, source, paletteBuffer, width, height, sourceOffset, stride)
+    elseif bpp == 4 then
+        Video.blitRGBA(editableImage, source, width, height, sourceOffset, stride)
+    end
+end
+function Video.blitIndexed(editableImage: EditableImage, indices: buffer, palette: buffer, width: number?, height: number?, sourceOffset: number?, stride: number?)
+    local w = width or Video.width
+    local h = height or Video.height
+    local offset = sourceOffset or 0
+    local rowStride = stride or w
+    local out = buffer.create(w * h * 4)
+    for y = 0, h - 1 do
+        for x = 0, w - 1 do
+            local paletteOffset = buffer.readu8(indices, offset + y * rowStride + x) * 4
+            local outOffset = (y * w + x) * 4
+            buffer.writeu8(out, outOffset, buffer.readu8(palette, paletteOffset))
+            buffer.writeu8(out, outOffset + 1, buffer.readu8(palette, paletteOffset + 1))
+            buffer.writeu8(out, outOffset + 2, buffer.readu8(palette, paletteOffset + 2))
+            buffer.writeu8(out, outOffset + 3, buffer.readu8(palette, paletteOffset + 3))
+        end
+    end
+    editableImage:WritePixelsBuffer(Vector2.zero, Vector2.new(w, h), out)
+end
+return Video
+''', encoding="utf-8")
+    (p / "compat.luau").write_text('''--!optimize 2
+-- ROBLOX COMPATIBILITY STUBS: replace/extend these at the Roblox integration boundary.
+-- These functions prevent missing-module/function imports; they are not an SDL implementation.
+local RunService = game:GetService("RunService")
+local Compat = {}
+local videoAdapter: any = nil
+function Compat.bindVideo(adapter: any)
+    videoAdapter = adapter
+end
+function Compat.I_FinishUpdate()
+    if videoAdapter then videoAdapter.present() end
+end
+function Compat.I_SetPalette(palette: any)
+    if videoAdapter then videoAdapter.setPalette(palette) end
+end
+function Compat.I_GetTime(): number return math.floor(os.clock() * 35) end
+function Compat.I_GetTimeMS(): number return math.floor(os.clock() * 1000) end
+function Compat.I_Sleep(milliseconds: number) task.wait(math.max(milliseconds, 0) / 1000) end
+function Compat.I_WaitVBL(count: number?)
+    for _ = 1, math.max(count or 1, 1) do RunService.Heartbeat:Wait() end
+end
+function Compat.I_Error(formatString: string, ...): never
+    error(string.format(formatString, ...), 2)
+end
+function Compat.I_OutputMsg(formatString: string, ...)
+    print(string.format(formatString, ...))
+end
+function Compat.I_StartSound(...): number return 0 end
+function Compat.I_StopSound(...) end
+function Compat.I_UpdateSound(...) end
+function Compat.I_SetSfxVolume(...) end
+function Compat.I_SetMusicVolume(...) end
+function Compat.I_ShutdownSound(...) end
+function Compat.SDL_Init(...): number return 0 end
+function Compat.SDL_InitSubSystem(...): number return 0 end
+function Compat.SDL_Quit(...) end
+function Compat.SDL_QuitSubSystem(...) end
+function Compat.SDL_GetTicks(): number return math.floor(os.clock() * 1000) end
+function Compat.SDL_Delay(milliseconds: number) task.wait(math.max(milliseconds, 0) / 1000) end
+function Compat.SDL_GetError(): string return "SDL is not available in the Roblox runtime" end
+function Compat.SDL_PollEvent(...): number return 0 end
+function Compat.SDL_ShowCursor(...): number return 0 end
+local function fallback(name: string)
+    return function(...)
+        if name == "I_Error" then error("SRB2 platform function I_Error invoked", 2) end
+        if string.find(name, "GetError") then return "Platform API not implemented: " .. name end
+        if string.find(name, "IsPlaying") or string.find(name, "SongPaused") then return false end
+        return 0
+    end
+end
+setmetatable(Compat, {
+    __index = function(self, key)
+        if type(key) == "string" and string.match(key, "^(I_|SDL_|SDLNet_|TTF_|Mix_|IMG_)") then
+            local value = fallback(key)
+            rawset(self, key, value)
+            return value
+        end
+        return nil
+    end,
+})
+return Compat
+''', encoding="utf-8")
+    (p / "input.luau").write_text('''--!optimize 2
+-- ROBLOX ADAPTER: map UserInputService/InputObject to SRB2 key/event values.
+local UserInputService = game:GetService("UserInputService")
+local Input = {}
+function Input.isKeyDown(keyCode: Enum.KeyCode): boolean
+    return UserInputService:IsKeyDown(keyCode)
+end
+function Input.getMousePosition(): Vector2
+    return UserInputService:GetMouseLocation()
+end
+function Input.isMouseButtonDown(button: Enum.UserInputType): boolean
+    return UserInputService:IsMouseButtonPressed(button)
+end
+return Input
+''', encoding="utf-8")
+    (p / "audio.luau").write_text('''--!optimize 2
+-- ROBLOX ADAPTER: connect decoded game sounds to SoundService or pooled Sound instances.
+local SoundService = game:GetService("SoundService")
+local Audio = {}
+function Audio.play(sound: Sound) sound:Play() end
+function Audio.stop(sound: Sound) sound:Stop() end
+function Audio.setVolume(sound: Sound, volume: number) sound.Volume = math.clamp(volume, 0, 10) / 10 end
+function Audio.create(soundId: string, parent: Instance?): Sound
+    local sound = Instance.new("Sound")
+    sound.SoundId = soundId
+    sound.Parent = parent or SoundService
+    return sound
+end
+return Audio
+''', encoding="utf-8")
+    (p / "wad.luau").write_text('''--!optimize 2
+-- ROBLOX ADAPTER: WAD buffers come from an approved asset/content delivery path.
+local Wad = {}
+export type Lump = { offset: number, size: number, name: string }
+export type Archive = { data: buffer, lumps: { [string]: Lump } }
+function Wad.readU8(data: buffer, offset: number): number return buffer.readu8(data, offset) end
+function Wad.readU16(data: buffer, offset: number): number return buffer.readu16(data, offset) end
+function Wad.readU32(data: buffer, offset: number): number return buffer.readu32(data, offset) end
+function Wad.slice(data: buffer, offset: number, length: number): buffer
+    local out = buffer.create(length)
+    buffer.copy(out, 0, data, offset, length)
+    return out
+end
+function Wad.open(data: buffer): Archive
+    local magic = buffer.readstring(data, 0, 4)
+    assert(magic == "IWAD" or magic == "PWAD", "Invalid WAD header")
+    local count = buffer.readu32(data, 4)
+    local directory = buffer.readu32(data, 8)
+    assert(directory + count * 16 <= buffer.len(data), "WAD directory outside buffer")
+    local lumps: { [string]: Lump } = {}
+    for i = 0, count - 1 do
+        local at = directory + i * 16
+        local offset = buffer.readu32(data, at)
+        local size = buffer.readu32(data, at + 4)
+        local rawName = buffer.readstring(data, at + 8, 8)
+        local name = string.gsub(rawName, "%z.*$", "")
+        assert(offset + size <= buffer.len(data), "WAD lump outside buffer: " .. name)
+        lumps[string.upper(name)] = { offset = offset, size = size, name = name }
+    end
+    return { data = data, lumps = lumps }
+end
+function Wad.readLump(archive: Archive, name: string): buffer
+    local lump = archive.lumps[string.upper(name)]
+    assert(lump ~= nil, "Missing WAD lump: " .. name)
+    return Wad.slice(archive.data, lump.offset, lump.size)
+end
+return Wad
+''', encoding="utf-8")
+    (p / "system.luau").write_text('''--!optimize 2
+-- ROBLOX ADAPTER: deterministic runtime helpers and explicit size registry.
+local RunService = game:GetService("RunService")
+local System = {}
+local sizes = { char = 1, ["unsigned char"] = 1, short = 2, int = 4, long = 4, float = 4, double = 8 }
+function System.clock(): number return os.clock() end
+function System.getTimeMS(): number return math.floor(os.clock() * 1000) end
+function System.getTicks(): number return math.floor(os.clock() * 35) end
+function System.sleep(milliseconds: number) task.wait(math.max(milliseconds, 0) / 1000) end
+function System.waitTick() RunService.Heartbeat:Wait() end
+function System.sizeof(cType: string): number
+    local normalized = string.gsub(cType, "^const%s+", "")
+    local size = sizes[normalized] or sizes[string.gsub(normalized, "%s+", "")]
+    if size ~= nil then return size end
+    if string.find(normalized, "%*") then return 8 end
+    local base, dimensions = string.match(normalized, "^(.-)%s*(%b[])%s*$")
+    if base and dimensions then
+        local count = tonumber(string.match(dimensions, "%d+"))
+        if count then return System.sizeof(base) * count end
+    end
+    error("sizeof is not registered for C type: " .. cType)
+end
+local function ptrParts(ptr: any): (buffer, number)
+    if typeof(ptr) == "buffer" then return ptr, 0 end
+    return ptr.buf, ptr.off
+end
+function System.ptr_compare(a: any, b: any, op: string): boolean
+    local ab, ao = ptrParts(a); local bb, bo = ptrParts(b)
+    if ab ~= bb then
+        if op == "eq" then return false end
+        if op == "ne" then return true end
+        error("relational comparison of unrelated C pointers")
+    end
+    if op == "eq" then return ao == bo end
+    if op == "ne" then return ao ~= bo end
+    if op == "lt" then return ao < bo end
+    if op == "le" then return ao <= bo end
+    if op == "gt" then return ao > bo end
+    if op == "ge" then return ao >= bo end
+    error("unknown pointer comparison operator: " .. op)
+end
+function System.ptr_add(ptr: any, offset: number): any
+    local b, o = ptrParts(ptr)
+    return { buf = b, off = o + offset }
+end
+function System.ptr_diff(a: any, b: any): number
+    local ab, ao = ptrParts(a); local bb, bo = ptrParts(b)
+    if ab ~= bb then error("C pointer subtraction across different buffers") end
+    return ao - bo
+end
+function System.record_ptr_add(array: {any}, offset: number): any
+    return array[offset + 1]
+end
+function System.record_ptr_diff(pointer: any, array: any): number
+    if typeof(array) == "table" then
+        local index = table.find(array, pointer)
+        if index ~= nil then return index - 1 end
+    end
+    error("record pointer subtraction requires a pointer into the same C array")
+end
+function System.ptr_readu8(ptr: any, offset: number): number
+    local b, o = ptrParts(ptr)
+    return buffer.readu8(b, o + offset)
+end
+function System.ptr_writeu8(ptr: any, offset: number, value: number)
+    local b, o = ptrParts(ptr)
+    buffer.writeu8(b, o + offset, value)
+end
+function System.deref(ptr: any): any
+    if typeof(ptr) == "table" and ptr.__c2luau_ref then return ptr.get() end
+    return ptr.value
+end
+function System.assignDeref(ptr: any, value: any): any
+    if typeof(ptr) == "table" and ptr.__c2luau_ref then ptr.set(value) else ptr.value = value end
+    return value
+end
+function System.memset(data: any, value: number, length: number)
+    if typeof(data) == "table" and data.buf == nil then
+        for key in pairs(data) do data[key] = value end
+        return data
+    end
+    local b, o = ptrParts(data)
+    for i = 0, length - 1 do buffer.writeu8(b, o + i, bit32.band(value, 255)) end
+    return data
+end
+function System.memcpy(dst: any, src: any, length: number)
+    if typeof(dst) == "table" and typeof(src) == "table" and dst.buf == nil and src.buf == nil then
+        for key, value in pairs(src) do dst[key] = value end
+        return dst
+    end
+    local db, doff = ptrParts(dst); local sb, soff = ptrParts(src)
+    buffer.copy(db, doff, sb, soff, length)
+    return dst
+end
+function System.memcmp(a: any, b: any, length: number): number
+    local ab, ao = ptrParts(a); local bb, bo = ptrParts(b)
+    for i = 0, length - 1 do
+        local av, bv = buffer.readu8(ab, ao + i), buffer.readu8(bb, bo + i)
+        if av ~= bv then return av - bv end
+    end
+    return 0
+end
+function System.fixedDiv(a: number, b: number): number
+    if b == 0 then return if a < 0 then -2147483648 else 2147483647 end
+    local quotient = (a * 65536) / b
+    return if quotient < 0 then math.ceil(quotient) else math.floor(quotient)
+end
+function System.fixedMul(a: number, b: number): number
+    local ua, ub = bit32.band(a, 0xffffffff), bit32.band(b, 0xffffffff)
+    local a0, a1 = bit32.band(ua, 0xffff), bit32.rshift(ua, 16)
+    local b0, b1 = bit32.band(ub, 0xffff), bit32.rshift(ub, 16)
+    local low = a0 * b0
+    local high = math.floor(low / 65536) + a1 * b0 + a0 * b1 + (a1 * b1 * 65536)
+    high = bit32.band(high, 0xffffffff)
+    return if high >= 0x80000000 then high - 0x100000000 else high
+end
+return System
+''', encoding="utf-8")
+    # Use Clang's target ABI layout for record sizes so C sizeof expressions
+    # have a deterministic value in the Luau runtime adapter.
+    size_map = {
+        "char": 1, "signed char": 1, "unsigned char": 1,
+        "short": 2, "unsigned short": 2, "int": 4, "unsigned int": 4,
+        "long": 8, "unsigned long": 8, "long long": 8, "unsigned long long": 8,
+        "float": 4, "double": 8, "long double": 16, "void *": 8,
+        "char *": 8, "const char *": 8, "UINT8": 1, "INT8": 1,
+        "UINT16": 2, "INT16": 2, "UINT32": 4, "INT32": 4,
+        "UINT64": 8, "INT64": 8, "fixed_t": 4, "ufixed_t": 4,
+        "angle_t": 4, "size_t": 8, "ssize_t": 8,
+    }
+    if records and frontend:
+        for name, rec in records.items():
+            size = frontend.record_sizes_by_tag.get(rec.layout_tag or name)
+            if size is None and rec.source_file and rec.source_line is not None:
+                size = frontend.record_sizes_by_loc.get((rec.source_file, rec.source_line))
+            if size is None and rec.source_line is not None:
+                # Clang sometimes omits header filenames in JSON loc records; resolve a
+                # unique line match from its layout dump as a conservative fallback.
+                candidates = {v for (_, line), v in frontend.record_sizes_by_loc.items() if line == rec.source_line}
+                if len(candidates) == 1:
+                    size = next(iter(candidates))
+            if size is not None:
+                size_map[name] = size
+                size_map[("union " if rec.union else "struct ") + name] = size
+    size_entries = ", ".join(f"[{luau_string(name)}] = {size}" for name, size in sorted(size_map.items()))
+    system_path = p / "system.luau"
+    system_text = system_path.read_text(encoding="utf-8")
+    system_text = re.sub(r"local sizes = \{[^\n]*\}", "local sizes = {" + size_entries + "}", system_text, count=1)
+    system_path.write_text(system_text, encoding="utf-8")
+    (p / "README.md").write_text('''# Roblox platform adapters
+
+These adapters are dependency-free Luau modules (other than Roblox APIs) and
+are intentionally explicit integration points. Replace the marked methods
+with the game's EditableImage, input, SoundService, and asset/WAD services.
+
+`video.blitIndexed` converts palette indices to RGBA8 and writes an
+`EditableImage`; `video.present` accepts either a direct screen `buffer` or the
+`{ buf, off }` byte-pointer representation emitted by the compiler. `video.attachScreens`
+initializes the software framebuffer storage expected by the legacy renderer.
+For a four-byte RGBA surface, `video.present` copies rows directly; for an
+8-bit indexed surface, it uses the palette installed by `I_SetPalette`.
+
+Bind an `EditableImage` from the Roblox client before the first frame:
+
+```lua
+local root = require(path.to.luau_out.init)
+local platform = require(path.to.luau_out.platform)
+platform.video.bind(editableImage)
+```
+
+`wad.open` parses a WAD header and directory from a native Luau `buffer`.
+`input`, `audio`, and `system` are Roblox-facing adapters.
+
+`compat` supplies marked fallback functions for unavailable `I_*`, SDL, and
+related C platform APIs. It exists to keep generated imports resolvable; it is
+not a full SDL or audio/video backend. Replace these fallbacks with the project
+runtime's concrete event, audio, timing, asset-loading, and lifecycle integrations.
+''', encoding="utf-8")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Translate SRB2 C translation units to readable Luau using Clang AST.")
+    ap.add_argument("--root", type=Path, default=Path.cwd(), help="SRB2 repository root")
+    ap.add_argument("--source-dir", type=Path, default=Path("src"), help="Source directory to scan")
+    ap.add_argument("--out", type=Path, default=Path("luau_out"), help="Luau output root")
+    ap.add_argument("--files", nargs="*", help="Specific C files (relative to root)")
+    ap.add_argument("--exclude-dir", action="append", default=[], help="Skip a directory name or path when recursively scanning sources")
+    ap.add_argument("--clang", default=os.environ.get("CLANG", "clang"))
+    ap.add_argument("--define", action="append", default=["UNIXCOMMON", "LINUX", "LINUX64", "HAVE_ZLIB", "HAVE_PNG", "_LARGEFILE64_SOURCE"], help="Preprocessor definition (repeatable)")
+    ap.add_argument("--include", action="append", default=[], help="Additional include directory relative to root")
+    ap.add_argument("--clang-arg", action="append", default=[], help="Extra clang argument (repeatable)")
+    ap.add_argument("--strict", action="store_true", help="Fail on any AST construct not lowered by the backend")
+    ap.add_argument("--continue-on-parse-error", action="store_true", help="Record and continue after Clang errors")
+    ap.add_argument("--no-platform", action="store_true", help="Do not emit Roblox platform adapters")
+    args = ap.parse_args()
+
+    root = args.root.resolve()
+    out_root = args.out if args.out.is_absolute() else root / args.out
+    out_root.mkdir(parents=True, exist_ok=True)
+    src_dir = args.source_dir if args.source_dir.is_absolute() else root / args.source_dir
+    if args.files:
+        sources = [((root / f).resolve() if not Path(f).is_absolute() else Path(f).resolve()) for f in args.files]
+    else:
+        excluded = set(args.exclude_dir)
+        sources = sorted(p.resolve() for p in src_dir.rglob("*.c") if p.is_file() and not any(part in excluded or str(Path(*p.relative_to(src_dir).parts[:i+1])) in excluded for i, part in enumerate(p.relative_to(src_dir).parts[:-1])))
+    if not sources:
+        ap.error(f"No C sources found under {src_dir}")
+
+    frontend = ClangFrontend(root, args.clang, args.clang_arg, args.define, args.include)
+    parse_failures: list[dict[str, str]] = []
+    records: dict[str, Record] = {}
+    globals_: set[str] = set()
+    global_types: dict[str, str] = {}
+    funcs: set[str] = set()
+    defined_functions: set[str] = set()
+    parsed_sources: list[Path] = []
+    # Metadata pass is per-translation-unit to keep peak memory bounded on SRB2 headers.
+    for i, source in enumerate(sources, 1):
+        try:
+            print(f"[{i}/{len(sources)}] Clang metadata {source.relative_to(root)}", file=sys.stderr)
+            ast = frontend.parse(source)
+            recs, globs, gtypes, functions = collect_records_and_symbols(root, [(source, ast)])
+            for top_level in children(ast):
+                if top_level.get("kind") == "FunctionDecl" and top_level.get("name") and top_level.get("storageClass") != "static" and any(x.get("kind") == "CompoundStmt" for x in children(top_level)):
+                    defined_functions.add(top_level["name"])
+            for record_name, record in recs.items():
+                # Preserve the first complete AST location for ABI-size lookup; later
+                # translation units may see the same typedef through a different include path.
+                records.setdefault(record_name, record)
+            globals_.update(globs); global_types.update(gtypes); funcs.update(functions)
+            parsed_sources.append(source)
+            del ast
+        except TranslationError as e:
+            parse_failures.append({"source": str(source.relative_to(root)), "error": str(e)})
+            print(str(e), file=sys.stderr)
+            if not args.continue_on_parse_error:
+                raise
+
+    # Once all declarations are known, emit per-unit bodies in a second bounded-memory pass.
+    # Function identifiers share the registry too, so declarations and calls cross files.
+    all_symbols = globals_ | funcs
+    write_registry(out_root, all_symbols, global_types)
+    write_types(out_root, records)
+    if not args.no_platform:
+        write_platform(out_root, records, frontend)
+
+    diagnostics: list[dict[str, Any]] = []
+    for i, source in enumerate(parsed_sources, 1):
+        ast = frontend.parse(source)
+        rel = source.relative_to(root)
+        out = out_root / rel.with_suffix(".luau")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        unit = CToLuau(root, ast, source, out_root, all_symbols, global_types, funcs, records, args.strict, defined_functions)
+        text, errors = unit.generate()
+        out.write_text(text, encoding="utf-8")
+        diagnostics.append({"source": str(source.relative_to(root)), "output": str(out.relative_to(out_root)), "unsupported_nodes": len(errors), "diagnostics": errors})
+        print(f"[{i}/{len(parsed_sources)}] wrote {out.relative_to(out_root)} ({len(errors)} diagnostics)", file=sys.stderr)
+        del ast
+
+    report = {
+        "compiler": "c2luau-clang-ast",
+        "clang": args.clang,
+        "sources_requested": len(sources),
+        "sources_translated": len(parsed_sources),
+        "parse_failures": parse_failures,
+        "unsupported_count": sum(x["unsupported_nodes"] for x in diagnostics),
+        "units": diagnostics,
+        "notes": [
+            "Clang handles preprocessing, macros, includes, conditional compilation, and C parsing.",
+            "This backend is an AST translator, not a byte-for-byte C runtime; unsupported AST nodes are annotated and listed.",
+            "C union active-member aliasing, general non-byte pointer arithmetic, static local storage duration, and arbitrary computed goto require dedicated runtime lowering.",
+            "Unimplemented OS-specific I_*/SDL_* symbols route to marked platform compatibility stubs; those stubs are integration points, not a complete SDL implementation.",
+        ],
+    }
+    # Deterministic entry point: requiring it loads every emitted translation unit before returning globals.
+    init_lines = ["--!optimize 2", "-- Generated SRB2 module bootstrap.", "local shared = require(script.Parent.shared_registry)"]
+    for source in parsed_sources:
+        parts = list(source.relative_to(root).with_suffix("").parts)
+        ref = "script" + "".join("." + clean_name(part) if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", part) else "[" + luau_string(part) + "]" for part in parts)
+        init_lines.append("require(" + ref + ")")
+    init_lines.append("local platform = require(script.Parent.platform)")
+    init_lines.append("platform.video.attachScreens(shared)")
+    init_lines.append("platform.video.configure(shared)")
+    init_lines.append("platform.compat.bindVideo(platform.video)")
+    init_lines.append("return shared")
+    (out_root / "init.luau").write_text("\n".join(init_lines) + "\n", encoding="utf-8")
+    (out_root / "translation-report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(f"Translated {len(parsed_sources)}/{len(sources)} files; unsupported AST nodes: {report['unsupported_count']}; parse failures: {len(parse_failures)}", file=sys.stderr)
+    if parse_failures and not args.continue_on_parse_error:
+        return 2
+    if args.strict and report["unsupported_count"]:
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except TranslationError as e:
+        print(e, file=sys.stderr)
+        raise SystemExit(2)
