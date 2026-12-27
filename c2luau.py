@@ -194,7 +194,8 @@ class Decl:
 
 
 class ClangFrontend:
-    def __init__(self, root: Path, clang: str, extra_args: list[str], defines: list[str], includes: list[str]):
+    def __init__(self, root: Path, clang: str, extra_args: list[str], defines: list[str],
+                 includes: list[str], compile_commands: Path | None = None):
         self.root = root.resolve()
         self.clang = clang
         self.extra_args = extra_args
@@ -202,6 +203,130 @@ class ClangFrontend:
         self.includes = includes
         self.record_sizes_by_tag: dict[str, int] = {}
         self.record_sizes_by_loc: dict[tuple[str, int], int] = {}
+        self.compile_commands_path = self._find_compile_commands(compile_commands)
+        self.compile_args_by_source = self._load_compile_commands(self.compile_commands_path)
+
+    def _find_compile_commands(self, requested: Path | None) -> Path | None:
+        """Find a CMake compilation database so Clang sees the project's real defines/includes."""
+        if requested is not None:
+            path = requested if requested.is_absolute() else self.root / requested
+            if not path.is_file():
+                raise TranslationError(f"Compilation database not found: {path}")
+            return path.resolve()
+        candidates = [self.root / "compile_commands.json"]
+        candidates.extend(sorted(self.root.glob("build*/compile_commands.json")))
+        candidates.extend(sorted(self.root.glob("cmake-build*/compile_commands.json")))
+        candidates.extend(sorted(self.root.glob("out/build*/compile_commands.json")))
+        return next((p.resolve() for p in candidates if p.is_file()), None)
+
+    @staticmethod
+    def _expand_response_files(args: list[str], directory: Path) -> list[str]:
+        expanded: list[str] = []
+        for arg in args:
+            if arg.startswith("@"):
+                response = Path(arg[1:])
+                if not response.is_absolute():
+                    response = directory / response
+                try:
+                    expanded.extend(shlex.split(response.read_text(encoding="utf-8")))
+                    continue
+                except OSError:
+                    pass
+            expanded.append(arg)
+        return expanded
+
+    def _load_compile_commands(self, path: Path | None) -> dict[Path, list[str]]:
+        if path is None:
+            return {}
+        try:
+            entries = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise TranslationError(f"Cannot read compilation database {path}: {exc}") from exc
+        result: dict[Path, list[str]] = {}
+        paired_path_flags = {"-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros", "-isysroot", "--sysroot", "-target"}
+        skip_paired_flags = {"-o", "-MF", "-MT", "-MQ", "-MJ"}
+        for entry in entries:
+            if not isinstance(entry, dict) or not entry.get("file") or not entry.get("directory"):
+                continue
+            directory = Path(entry["directory"]).resolve()
+            source = Path(entry["file"])
+            if not source.is_absolute():
+                source = directory / source
+            source = source.resolve()
+            raw = entry.get("arguments")
+            if not isinstance(raw, list):
+                command = entry.get("command")
+                if not isinstance(command, str):
+                    continue
+                raw = shlex.split(command)
+            args = self._expand_response_files([str(x) for x in raw][1:], directory)
+            filtered: list[str] = []
+            i = 0
+            while i < len(args):
+                arg = args[i]
+                if arg in {"-c", "-MD", "-MMD", "-MP", "-fsyntax-only"}:
+                    i += 1
+                    continue
+                if arg in skip_paired_flags:
+                    i += 2
+                    continue
+                if arg in paired_path_flags and i + 1 < len(args):
+                    value = args[i + 1]
+                    if arg in {"-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros", "-isysroot", "--sysroot"}:
+                        candidate = Path(value)
+                        if not candidate.is_absolute():
+                            candidate = directory / candidate
+                        value = str(candidate.resolve())
+                    filtered.extend([arg, value])
+                    i += 2
+                    continue
+                if arg.startswith("-o") and arg != "-ObjC":
+                    i += 1
+                    continue
+                # The compilation database's source operand is replaced by the
+                # absolute source operand supplied by parse().
+                candidate = Path(arg)
+                if not arg.startswith("-") and (candidate == Path(entry["file"]) or (directory / candidate).resolve() == source):
+                    i += 1
+                    continue
+                # CMake sometimes emits joined include flags (for example
+                # -I../generated) rather than the two-token form handled above.
+                joined_prefixes = ("-idirafter", "-isystem", "-iquote", "-isysroot", "-include", "-imacros", "-I")
+                matched_prefix = next((prefix for prefix in joined_prefixes if arg.startswith(prefix) and len(arg) > len(prefix)), None)
+                if matched_prefix:
+                    value = arg[len(matched_prefix):]
+                    candidate = Path(value)
+                    if not candidate.is_absolute():
+                        candidate = directory / candidate
+                    arg = matched_prefix + str(candidate.resolve())
+                elif arg.startswith("--sysroot="):
+                    value = arg.split("=", 1)[1]
+                    candidate = Path(value)
+                    if not candidate.is_absolute():
+                        candidate = directory / candidate
+                    arg = "--sysroot=" + str(candidate.resolve())
+                filtered.append(arg)
+                i += 1
+            result[source] = filtered
+        return result
+
+    def _source_compile_args(self, source: Path) -> list[str]:
+        return self.compile_args_by_source.get(source.resolve(), [])
+
+    def _curl_fallback_args(self, source: Path) -> list[str]:
+        """Use pkg-config's libcurl headers for d_netfil when available."""
+        if source.name != "d_netfil.c":
+            return []
+        try:
+            probe = subprocess.run(["pkg-config", "--exists", "libcurl"], capture_output=True, text=True)
+            if probe.returncode != 0:
+                return []
+            flags = subprocess.run(["pkg-config", "--cflags", "libcurl"], capture_output=True, text=True)
+            if flags.returncode != 0:
+                return []
+            return shlex.split(flags.stdout) + ["-include", "curl/curl.h"]
+        except FileNotFoundError:
+            return []
 
     def _collect_record_layouts(self, text: str) -> None:
         for chunk in text.split("*** Dumping AST Record Layout")[1:]:
@@ -224,13 +349,26 @@ class ClangFrontend:
                 self.record_sizes_by_tag[name.split()[0]] = size
 
     def parse(self, path: Path) -> dict[str, Any]:
-        cmd = [self.clang, "-std=gnu2x", "-fsyntax-only", "-Wno-everything", "-ferror-limit=0", "-Xclang", "-fdump-record-layouts-complete", "-Xclang", "-ast-dump=json"]
+        cmd = [self.clang, "-std=gnu2x", "-fsyntax-only", "-Wno-everything", "-Wno-error",
+               "-ferror-limit=0", "-Xclang", "-fdump-record-layouts-complete",
+               "-Xclang", "-ast-dump=json"]
         cmd += ["-I", str(self.root / "src"), "-I", str(self.root / "src" / "netcode")]
         for p in self.includes:
             cmd += ["-I", str((self.root / p).resolve())]
+        # A few SRB2 portability/lookup-table sources intentionally rely on the
+        # common C integer typedef headers being present in their includer.
+        # These standard headers are harmless for ordinary translation units.
+        cmd += ["-include", "stddef.h", "-include", "stdint.h"]
         for d in self.defines:
             cmd.append("-D" + d)
+        # Prefer the exact compiler flags emitted by CMake (feature tests,
+        # generated config headers, optional-library include paths, target ABI).
+        cmd += self._source_compile_args(path)
+        cmd += self._curl_fallback_args(path)
         cmd += self.extra_args
+        # Compilation databases may carry -Wall/-Werror from the native build;
+        # diagnostics are tracked as parse failures only when Clang cannot form an AST.
+        cmd += ["-Wno-everything", "-Wno-error"]
         try:
             source_arg = path.relative_to(self.root).as_posix()
         except ValueError:
@@ -241,8 +379,17 @@ class ClangFrontend:
         except FileNotFoundError as e:
             raise TranslationError(f"Clang executable not found: {self.clang}") from e
         if proc.returncode != 0:
-            tail = "\n".join(proc.stderr.splitlines()[-35:])
-            raise TranslationError(f"Clang failed for {path.relative_to(self.root)}:\n{tail}")
+            lines = proc.stderr.splitlines()
+            errors = [line for line in lines if ": error:" in line or " fatal error:" in line]
+            if errors:
+                shown = errors[:18]
+                if len(errors) > 24:
+                    shown += ["... additional diagnostics omitted ..."] + errors[-6:]
+                detail = "\n".join(shown)
+            else:
+                detail = "\n".join(lines[-30:])
+            source_display = path.relative_to(self.root) if path.is_relative_to(self.root) else path
+            raise TranslationError(f"Clang failed for {source_display}:\n{detail}")
         try:
             marker = proc.stdout.rfind("\n{\n  \"id\":")
             if marker >= 0:
@@ -299,8 +446,14 @@ class CToLuau:
         return _Block(self)
 
     def error(self, node: dict[str, Any], msg: str) -> str:
-        loc = node.get("loc", {})
+        loc = node.get("loc") or node.get("range", {}).get("begin") or {}
         line = loc.get("line", "?")
+        if line == "?":
+            for key in ("expansionLoc", "spellingLoc"):
+                nested = loc.get(key, {}) if isinstance(loc, dict) else {}
+                if nested.get("line") is not None:
+                    line = nested["line"]
+                    break
         item = f"{self.source.relative_to(self.root)}:{line}: {msg} [{node.get('kind')}]"
         self.errors.append(item)
         if self.strict:
@@ -1082,6 +1235,14 @@ class CToLuau:
             elif in_project_header and has_body and n.get("storageClass") == "static":
                 # Emit header-local static helpers in each translation unit that uses them.
                 decls.append(n)
+            elif current_file and current_file.suffix == ".c" and (self.root / "src").resolve() in current_file.parents:
+                # Some SRB2 implementation files are intentionally included as
+                # textual fragments (for example lookup tables and renderer code).
+                # Their definitions belong to the including TU, not a second module.
+                if n.get("kind") == "FunctionDecl" and has_body:
+                    decls.append(n)
+                elif n.get("kind") == "VarDecl":
+                    decls.append(n)
         # Declare translation-unit-local functions before any body, including forward calls.
         funcs = [n for n in decls if n.get("kind") == "FunctionDecl"]
         static_funcs = [n.get("name") for n in funcs if n.get("storageClass") == "static" and n.get("name")]
@@ -1160,8 +1321,10 @@ def collect_records_and_symbols(root: Path, asts: list[tuple[Path, dict[str, Any
                         record_ids[n.get("id", "")] = rec
                         if tag:
                             records[tag] = rec
-            if current_file == source.resolve():
-                if n.get("kind") == "FunctionDecl" and n.get("name") and n.get("storageClass") != "static":
+            is_included_c = bool(current_file and current_file != source.resolve()
+                                 and current_file.suffix == ".c" and src_root in current_file.parents)
+            if current_file == source.resolve() or is_included_c:
+                if n.get("kind") == "FunctionDecl" and n.get("name") and n.get("storageClass") != "static" and any(x.get("kind") == "CompoundStmt" for x in children(n)):
                     funcs.add(n["name"])
                 elif n.get("kind") == "VarDecl" and n.get("name"):
                     globals_.add(n["name"])
@@ -1716,6 +1879,34 @@ runtime's concrete event, audio, timing, asset-loading, and lifecycle integratio
 ''', encoding="utf-8")
 
 
+def find_included_c_fragments(root: Path, scan_sources: list[Path], include_dirs: list[str]) -> set[Path]:
+    """Return .c files textually included by another C file in the source tree."""
+    root = root.resolve()
+    search_dirs = [root / "src", root / "src" / "netcode", root]
+    search_dirs.extend((root / p).resolve() for p in include_dirs)
+    included: set[Path] = set()
+    include_re = re.compile(r'^\s*#\s*include\s*["<]([^">]+\.c)[">]', re.MULTILINE)
+    for owner in scan_sources:
+        try:
+            text = owner.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for name in include_re.findall(text):
+            candidate = Path(name)
+            probes = ([owner.parent / candidate] if not candidate.is_absolute() else [candidate])
+            if not candidate.is_absolute():
+                probes.extend(directory / candidate for directory in search_dirs)
+            for probe in probes:
+                try:
+                    resolved = probe.resolve()
+                except OSError:
+                    continue
+                if resolved.is_file() and resolved.suffix == ".c":
+                    included.add(resolved)
+                    break
+    return included
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Translate SRB2 C translation units to readable Luau using Clang AST.")
     ap.add_argument("--root", type=Path, default=Path.cwd(), help="SRB2 repository root")
@@ -1727,6 +1918,8 @@ def main() -> int:
     ap.add_argument("--define", action="append", default=["UNIXCOMMON", "LINUX", "LINUX64", "HAVE_ZLIB", "HAVE_PNG", "_LARGEFILE64_SOURCE"], help="Preprocessor definition (repeatable)")
     ap.add_argument("--include", action="append", default=[], help="Additional include directory relative to root")
     ap.add_argument("--clang-arg", action="append", default=[], help="Extra clang argument (repeatable)")
+    ap.add_argument("--compile-commands", type=Path, help="CMake compile_commands.json (auto-detected when present)")
+    ap.add_argument("--include-fragments", action="store_true", help="Also translate .c files textually included by another C file")
     ap.add_argument("--strict", action="store_true", help="Fail on any AST construct not lowered by the backend")
     ap.add_argument("--continue-on-parse-error", action="store_true", help="Record and continue after Clang errors")
     ap.add_argument("--no-platform", action="store_true", help="Do not emit Roblox platform adapters")
@@ -1741,10 +1934,23 @@ def main() -> int:
     else:
         excluded = set(args.exclude_dir)
         sources = sorted(p.resolve() for p in src_dir.rglob("*.c") if p.is_file() and not any(part in excluded or str(Path(*p.relative_to(src_dir).parts[:i+1])) in excluded for i, part in enumerate(p.relative_to(src_dir).parts[:-1])))
+    discovered_source_count = len(sources)
+    source_fragments_excluded: list[str] = []
+    if not args.include_fragments:
+        # When --files selects a subset, still scan the whole source directory to
+        # discover fragments included by a parent TU outside that subset.
+        scan_sources = sources if not args.files else sorted(p.resolve() for p in src_dir.rglob("*.c") if p.is_file())
+        included_fragments = find_included_c_fragments(root, scan_sources, args.include)
+        source_fragments_excluded = sorted(p.relative_to(root).as_posix() for p in sources if p.resolve() in included_fragments)
+        if source_fragments_excluded:
+            sources = [p for p in sources if p.resolve() not in included_fragments]
+            print(f"Excluded {len(source_fragments_excluded)} text-included .c fragments from standalone translation", file=sys.stderr)
     if not sources:
-        ap.error(f"No C sources found under {src_dir}")
+        ap.error(f"No C translation units found under {src_dir}")
 
-    frontend = ClangFrontend(root, args.clang, args.clang_arg, args.define, args.include)
+    frontend = ClangFrontend(root, args.clang, args.clang_arg, args.define, args.include, args.compile_commands)
+    if frontend.compile_commands_path:
+        print(f"Using compilation database: {frontend.compile_commands_path.relative_to(root) if frontend.compile_commands_path.is_relative_to(root) else frontend.compile_commands_path}", file=sys.stderr)
     parse_failures: list[dict[str, str]] = []
     records: dict[str, Record] = {}
     globals_: set[str] = set()
@@ -1798,18 +2004,31 @@ def main() -> int:
     report = {
         "compiler": "c2luau-clang-ast",
         "clang": args.clang,
+        "sources_discovered": discovered_source_count,
         "sources_requested": len(sources),
         "sources_translated": len(parsed_sources),
+        "source_fragments_excluded": source_fragments_excluded,
         "parse_failures": parse_failures,
         "unsupported_count": sum(x["unsupported_nodes"] for x in diagnostics),
+        "unsupported_by_kind": {},
         "units": diagnostics,
         "notes": [
             "Clang handles preprocessing, macros, includes, conditional compilation, and C parsing.",
+            "When available, compile_commands.json supplies the actual target's include paths and feature definitions.",
+            "Textually included .c implementation fragments are folded into their including translation unit, not translated twice.",
             "This backend is an AST translator, not a byte-for-byte C runtime; unsupported AST nodes are annotated and listed.",
             "C union active-member aliasing, general non-byte pointer arithmetic, static local storage duration, and arbitrary computed goto require dedicated runtime lowering.",
             "Unimplemented OS-specific I_*/SDL_* symbols route to marked platform compatibility stubs; those stubs are integration points, not a complete SDL implementation.",
         ],
     }
+    unsupported_by_kind: dict[str, int] = {}
+    for unit_report in diagnostics:
+        for diagnostic in unit_report["diagnostics"]:
+            match = re.search(r"\[([^\]]+)\]$", diagnostic)
+            kind = match.group(1) if match else "Unknown"
+            unsupported_by_kind[kind] = unsupported_by_kind.get(kind, 0) + 1
+    report["unsupported_by_kind"] = dict(sorted(unsupported_by_kind.items(), key=lambda item: (-item[1], item[0])))
+
     # Deterministic entry point: requiring it loads every emitted translation unit before returning globals.
     init_lines = ["--!optimize 2", "-- Generated SRB2 module bootstrap.", "local shared = require(script.Parent.shared_registry)"]
     for source in parsed_sources:
