@@ -770,6 +770,52 @@ class CToLuau:
         kind = node.get("kind", "")
         return kind.endswith("Attr") or kind in {"FullComment", "AnnotateAttr"}
 
+    def _expression_has_side_effects(self, node: dict[str, Any] | None) -> bool:
+        """Whether evaluating a C expression can change observable program state.
+
+        C permits value-only expression statements such as ``(void)choice`` and
+        ``x + 1``. Luau does not permit arbitrary expression statements, so those
+        must disappear when their value is discarded. Expressions that contain
+        calls, writes, increments, or vararg consumption are retained.
+        """
+        if not node:
+            return False
+        kind = node.get("kind", "")
+        kids = children(node)
+        if self._is_attribute_node(node):
+            return False
+        if kind == "GenericSelectionExpr":
+            # The controlling expression and unselected associations are unevaluated.
+            associations = [
+                child for child in kids
+                if child.get("associationKind") in {"case", "default"}
+            ]
+            selected = next((child for child in associations if child.get("selected") is True), None)
+            return any(self._expression_has_side_effects(child) for child in children(selected or {}))
+        if kind in {"CallExpr", "VAArgExpr", "AtomicExpr", "CXXNewExpr", "CXXDeleteExpr"}:
+            return True
+        if kind in {"BinaryOperator", "CompoundAssignOperator"}:
+            if node.get("opcode") in {"=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="}:
+                return True
+        if kind == "UnaryOperator" and node.get("opcode") in {"++", "--"}:
+            return True
+        return any(self._expression_has_side_effects(child) for child in kids)
+
+    def _expression_statement(self, node: dict[str, Any] | None) -> str | None:
+        """Return a valid Luau statement for a C full-expression, or None if pure."""
+        if not self._expression_has_side_effects(node):
+            return None
+        expression = self.expr(node)
+        # Luau only accepts calls and assignments as expression statements. The
+        # do/local wrapper is valid for every expression shape while preserving
+        # its effects and explicitly discarding the C result.
+        return "do local __c2luau_discarded = " + expression + " end"
+
+    def _emit_expression_statement(self, node: dict[str, Any] | None) -> None:
+        statement = self._expression_statement(node)
+        if statement is not None:
+            self.emit(statement)
+
     def _stmt_expr(self, node: dict[str, Any]) -> str:
         """Lower GNU ({ ...; value; }) to a Luau IIFE with a returned final value.
 
@@ -1565,10 +1611,10 @@ class CToLuau:
             if init.get("kind") == "DeclStmt":
                 self.decl_stmt(init)
             elif init.get("kind") != "NullStmt":
-                self.emit(self.expr(init))
+                self._emit_expression_statement(init)
             cond_text = self.expr(cond) if cond.get("kind") != "NullStmt" else "true"
             if self.goto_enabled: cond_text = f"({cond_text}) and (__goto_label == nil)"
-            inc_text = self.expr(inc) if inc.get("kind") != "NullStmt" else None
+            inc_text = self._expression_statement(inc) if inc.get("kind") != "NullStmt" else None
             self.emit("while " + cond_text + " do")
             with self.block():
                 self.loop_depth += 1
@@ -1688,9 +1734,10 @@ class CToLuau:
                 pass
             else:
                 self.error(node, "non-empty inline assembly has no Luau lowering")
-        elif k in {"CallExpr", "UnaryOperator", "ConditionalOperator", "GenericSelectionExpr", "StmtExpr", "OffsetOfExpr", "PredefinedExpr", "CStyleCastExpr", "ArraySubscriptExpr", "MemberExpr", "DeclRefExpr", "IntegerLiteral", "FloatingLiteral", "CharacterLiteral", "StringLiteral", "VAArgExpr", "BinaryOperator", "CompoundAssignOperator", "CXXBoolLiteralExpr", "GNUNullExpr"}:
-            # C expression statement (e.g. function call, ++i, or comma expression).
-            self.emit(self.expr(node))
+        elif k in {"CallExpr", "UnaryOperator", "ConditionalOperator", "GenericSelectionExpr", "StmtExpr", "OffsetOfExpr", "PredefinedExpr", "CStyleCastExpr", "CXXStaticCastExpr", "CXXReinterpretCastExpr", "CXXConstCastExpr", "ArraySubscriptExpr", "MemberExpr", "DeclRefExpr", "IntegerLiteral", "FloatingLiteral", "CharacterLiteral", "StringLiteral", "VAArgExpr", "BinaryOperator", "CompoundAssignOperator", "CXXBoolLiteralExpr", "GNUNullExpr", "CXXNullPtrLiteralExpr", "ImplicitCastExpr", "ExprWithCleanups", "FullExpr", "ConstantExpr"}:
+            # Discard pure C expressions (notably `(void)param`) and wrap
+            # effectful value expressions so they remain legal Luau statements.
+            self._emit_expression_statement(node)
         else:
             self.error(node, f"unsupported statement node {k}")
 
@@ -2567,7 +2614,56 @@ class RobloxInstance:
     children: dict[str, "RobloxInstance"] = dataclasses.field(default_factory=dict)
 
 
-def write_rbxmx(out_root: Path, destination: Path, model_name: str) -> tuple[Path, int]:
+def _roblox_startup_local_script(model_name: str) -> str:
+    """Client bootstrap: load every translated module, then enter SRB2 init/loop."""
+    return '''--!strict
+-- Generated SRB2 client launcher. Place the parent model under StarterPlayerScripts.
+local packageRoot = script.Parent
+local initModule = packageRoot:WaitForChild("init")
+assert(initModule:IsA("ModuleScript"), "SRB2Luau.init must be a ModuleScript")
+
+local okRequire, sharedOrError = pcall(require, initModule)
+if not okRequire then
+    error("[SRB2] Module bootstrap failed: " .. tostring(sharedOrError), 0)
+end
+
+local shared = sharedOrError
+assert(type(shared) == "table", "SRB2 bootstrap did not return its shared registry")
+
+local main = shared.D_SRB2Main
+if type(main) ~= "function" then
+    error("[SRB2] D_SRB2Main was not exported. Check that src/d_main.c was translated.", 0)
+end
+
+-- D_SRB2Main performs engine initialization; D_SRB2Loop owns the frame loop.
+task.spawn(function()
+    local okMain, mainError = pcall(main)
+    if not okMain then
+        warn("[SRB2] Engine initialization failed: " .. tostring(mainError))
+        return
+    end
+
+    local gameLoop = shared.D_SRB2Loop
+    if type(gameLoop) ~= "function" then
+        warn("[SRB2] D_SRB2Main returned, but D_SRB2Loop was not exported.")
+        return
+    end
+
+    local okLoop, loopError = pcall(gameLoop)
+    if not okLoop then
+        warn("[SRB2] Game loop stopped with an error: " .. tostring(loopError))
+    end
+end)
+'''
+
+
+def write_rbxmx(
+    out_root: Path,
+    destination: Path,
+    model_name: str,
+    startup_script_name: str = "StartSRB2",
+    include_startup_script: bool = True,
+) -> tuple[Path, int]:
     """Bundle generated Luau files as a Studio-importable Roblox XML model.
 
     Directory nodes with an init.luau become ModuleScripts whose children are
@@ -2618,6 +2714,15 @@ def write_rbxmx(out_root: Path, destination: Path, model_name: str) -> tuple[Pat
             child.source = source
         module_count += 1
 
+    if include_startup_script:
+        if startup_script_name in root_node.children:
+            raise TranslationError(f"Startup LocalScript name collides with generated module: {startup_script_name}")
+        root_node.children[startup_script_name] = RobloxInstance(
+            startup_script_name,
+            "LocalScript",
+            source=_roblox_startup_local_script(model_name),
+        )
+
     # ModuleScripts may contain child instances in Roblox, which is how the
     # generated package's `require(script.Parent.platform)` API is represented.
     referent = 0
@@ -2633,7 +2738,7 @@ def write_rbxmx(out_root: Path, destination: Path, model_name: str) -> tuple[Pat
         name.text = instance.name
         archivable = ET.SubElement(properties, "bool", {"name": "Archivable"})
         archivable.text = "true"
-        if instance.class_name == "ModuleScript":
+        if instance.class_name in {"ModuleScript", "LocalScript", "Script"}:
             source_property = ET.SubElement(properties, "ProtectedString", {"name": "Source"})
             source_property.text = instance.source or ""
         for child_name in sorted(instance.children):
@@ -2666,6 +2771,8 @@ def main() -> int:
     ap.add_argument("--model-name", default="SRB2Luau", help="Name of the Roblox Model created in the .rbxmx export")
     ap.add_argument("--rbxmx-out", type=Path, help="Roblox XML model output path (default: <out>/SRB2Luau.rbxmx)")
     ap.add_argument("--no-rbxmx", action="store_true", help="Disable the default Roblox .rbxmx model export")
+    ap.add_argument("--no-startup-local-script", action="store_true", help="Do not include the generated client game launcher")
+    ap.add_argument("--startup-script-name", default="StartSRB2", help="Name of the generated Roblox LocalScript")
     args = ap.parse_args()
 
     root = args.root.resolve()
@@ -2794,7 +2901,7 @@ def main() -> int:
     init_lines = ["--!optimize 2", "-- Generated SRB2 module bootstrap.", "local shared = require(script.Parent.shared_registry)"]
     for source in parsed_sources:
         parts = list(source.relative_to(root).with_suffix("").parts)
-        ref = "script" + "".join("." + clean_name(part) if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", part) else "[" + luau_string(part) + "]" for part in parts)
+        ref = "script.Parent" + "".join("." + clean_name(part) if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", part) else "[" + luau_string(part) + "]" for part in parts)
         init_lines.append("require(" + ref + ")")
     init_lines.append("local platform = require(script.Parent.platform)")
     init_lines.append("platform.video.attachScreens(shared)")
@@ -2810,28 +2917,39 @@ def main() -> int:
             model_path = out_root / f"{args.model_name}.rbxmx"
         else:
             model_path = args.rbxmx_out if args.rbxmx_out.is_absolute() else (root / args.rbxmx_out)
-        model_path, model_modules = write_rbxmx(out_root, model_path, args.model_name)
+        include_startup_script = not args.no_startup_local_script
+        model_path, model_modules = write_rbxmx(
+            out_root,
+            model_path,
+            args.model_name,
+            args.startup_script_name,
+            include_startup_script,
+        )
         report["roblox_model"] = {
             "format": "rbxmx",
             "path": str(model_path),
             "model_name": args.model_name,
             "module_scripts": model_modules,
-            "import_hint": "In Roblox Studio, use File > Insert from File and select this .rbxmx file.",
-            "require_example": f"local shared = require(workspace[{luau_string(args.model_name)}].init)",
+            "local_scripts": 1 if include_startup_script else 0,
+            "startup_local_script": args.startup_script_name if include_startup_script else None,
+            "import_hint": "In Roblox Studio, use File > Insert from File, then move the model under StarterPlayer > StarterPlayerScripts.",
+            "require_example": f"local shared = require(script.Parent.init)",
+            "startup_entrypoints": ["D_SRB2Main", "D_SRB2Loop"] if include_startup_script else [],
         }
         import_instructions = (
             f"# Roblox Studio import\n\n"
             f"1. In Studio, choose **File → Insert from File…** and select `{model_path.name}`.\n"
-            f"2. The imported Model is named `{args.model_name}`. Its bootstrap ModuleScript is `init`.\n"
-            f"3. Start from a server-side Script with: `local shared = require(workspace[{luau_string(args.model_name)}].init)`.\n\n"
-            "The generated platform adapters contain explicit compatibility stubs. The model imports the translated modules, but it is not a finished playable Roblox port until the remaining C semantics and game-specific Roblox services/assets are integrated. See `translation-report.json` for translator diagnostics.\n"
+            f"2. Move the entire `{args.model_name}` Model into **StarterPlayer → StarterPlayerScripts**.\n"
+            f"3. Its generated `{args.startup_script_name if include_startup_script else 'init'}` LocalScript will load `init`, call `D_SRB2Main`, and then enter `D_SRB2Loop`.\n\n"
+            "The generated platform adapters contain explicit compatibility stubs. Automatic startup wires the translated engine entry points, but it does not make the port fully playable by itself: WAD/assets, input, rendering, audio, filesystem, and other native platform integrations still need Roblox implementations. See `translation-report.json` for translator diagnostics.\n"
         )
         (out_root / "ROBLOX_IMPORT.md").write_text(import_instructions, encoding="utf-8")
 
     (out_root / "translation-report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"Translated {len(parsed_sources)}/{len(sources)} files; unsupported AST nodes: {report['unsupported_count']}; parse failures: {len(parse_failures)}", file=sys.stderr)
     if model_path is not None:
-        print(f"Created Roblox model: {model_path} ({model_modules} ModuleScripts)", file=sys.stderr)
+        startup_suffix = " + 1 LocalScript" if not args.no_startup_local_script else ""
+        print(f"Created Roblox model: {model_path} ({model_modules} ModuleScripts{startup_suffix})", file=sys.stderr)
     if parse_failures and not args.continue_on_parse_error:
         return 2
     if args.strict and report["unsupported_count"]:
