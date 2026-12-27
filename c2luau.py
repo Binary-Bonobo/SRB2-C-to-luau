@@ -1396,6 +1396,12 @@ class CToLuau:
     def expr(self, node: dict[str, Any] | None) -> str:
         if not node:
             return "nil"
+        # Clang wraps integer null-pointer constants (for example `return 0`
+        # from a pointer-returning function) in an implicit pointer cast.
+        # Stripping that cast before checking its meaning would emit numeric 0
+        # into Luau, where byte-pointer helpers expect a buffer or pointer table.
+        if type_is_pointer(c_type(node)) and is_null_pointer_value(node):
+            return "nil"
         k = node.get("kind", "")
         kids = children(node)
         op = node.get("opcode", "")
