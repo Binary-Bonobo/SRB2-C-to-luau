@@ -369,7 +369,7 @@ class ClangFrontend:
             "curl_easy_init", "curl_easy_cleanup", "curl_easy_setopt", "curl_easy_getinfo",
             "curl_easy_strerror", "curl_multi_init", "curl_multi_cleanup", "curl_multi_setopt",
             "curl_multi_add_handle", "curl_multi_remove_handle", "curl_multi_perform",
-            "curl_multi_info_read", "curl_multi_strerror", "curl_global_init",
+            "curl_multi_wait", "curl_multi_poll", "curl_multi_info_read", "curl_multi_strerror", "curl_global_init",
             "curl_global_cleanup", "curl_slist_append", "curl_slist_free_all",
         }
         declarations = [
@@ -384,6 +384,8 @@ class ClangFrontend:
             "CURLMcode curl_multi_add_handle(CURLM *, CURL *);",
             "CURLMcode curl_multi_remove_handle(CURLM *, CURL *);",
             "CURLMcode curl_multi_perform(CURLM *, int *);",
+            "CURLMcode curl_multi_wait(CURLM *, struct curl_waitfd *, unsigned int, int, int *);",
+            "CURLMcode curl_multi_poll(CURLM *, struct curl_waitfd *, unsigned int, int, int *);",
             "CURLMsg *curl_multi_info_read(CURLM *, int *);",
             "const char *curl_multi_strerror(CURLMcode);",
             "CURLcode curl_global_init(long);",
@@ -413,6 +415,7 @@ class ClangFrontend:
             "typedef int CURLMSG;",
             "typedef struct CURLMsg { int msg; CURL *easy_handle; union { void *whatever; CURLcode result; } data; } CURLMsg;",
             "typedef int curl_socket_t;",
+            "struct curl_waitfd { curl_socket_t fd; short events; short revents; };",
             "typedef size_t (*curl_write_callback)(char *, size_t, size_t, void *);",
             "typedef size_t (*curl_read_callback)(char *, size_t, size_t, void *);",
             *constant_lines,
@@ -625,6 +628,11 @@ class CToLuau:
         self.label_names: set[str] = set()
         self.boxed_locals: set[str] = set()
         self.goto_enabled = False
+        # FIELDFROM(type, ptr, field, next) expands to two offsetof nodes.
+        # Clang records both nodes at the macro expansion location, so index
+        # the source invocation once and associate offsets in AST traversal order.
+        self._macro_offset_parts: dict[str, tuple[str, str]] = {}
+        self._index_macro_offsetof_nodes()
 
     def emit(self, s: str = "") -> None:
         self.lines.append("    " * self.indent + s if s else "")
@@ -874,6 +882,97 @@ class CToLuau:
         return self.source_text, offset
 
     @staticmethod
+    def _macro_arguments_at(source_tail: str, macro_name: str) -> list[str] | None:
+        """Return balanced, top-level arguments for a macro invocation at source_tail."""
+        match = re.match(r"\s*" + re.escape(macro_name) + r"\s*\(", source_tail)
+        if not match:
+            return None
+        open_paren = match.end() - 1
+        depth = 0
+        quote: str | None = None
+        escaped = False
+        close = None
+        for index in range(open_paren, len(source_tail)):
+            char = source_tail[index]
+            if quote:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == quote:
+                    quote = None
+                continue
+            if char in {"\"", "'"}:
+                quote = char
+            elif char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+                if depth == 0:
+                    close = index
+                    break
+        if close is None:
+            return None
+        body = source_tail[open_paren + 1:close]
+        args: list[str] = []
+        while True:
+            split = CToLuau._split_top_level_comma(body)
+            if split is None:
+                args.append(body.strip())
+                break
+            args.append(split[0])
+            body = split[1]
+        # FIELDFROM's fourth argument sometimes has an explanatory block comment
+        # immediately before the identifier (for example /* -> */linecount).
+        args = [re.sub(r"/\*.*?\*/|//[^\r\n]*", "", arg, flags=re.S).strip() for arg in args]
+        return args
+
+    def _index_macro_offsetof_nodes(self) -> None:
+        """Pair Clang OffsetOfExpr nodes emitted from each FIELDFROM invocation."""
+        grouped: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        invocation_info: dict[tuple[str, int], tuple[str, list[str]]] = {}
+
+        def visit(node: dict[str, Any]) -> None:
+            if node.get("kind") == "OffsetOfExpr" and node.get("id"):
+                location = self._source_location(node)
+                source_data = self._source_text_for_node(node)
+                if location is not None and source_data is not None:
+                    source_text, offset = source_data
+                    tail = source_text[offset:]
+                    macro_match = re.match(r"\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(", tail)
+                    if macro_match:
+                        macro_name = macro_match.group(1)
+                        # Keep this narrow: arbitrary macros can contain offsets in
+                        # their arguments, but field/offset wrappers have an
+                        # unambiguous layout-oriented name.
+                        if macro_name.upper() == "FIELDFROM" or re.search(r"FIELD|OFFSET", macro_name, re.I):
+                            filename, source_offset = location
+                            key = (filename, source_offset)
+                            grouped.setdefault(key, []).append(node)
+                            if key not in invocation_info:
+                                args = self._macro_arguments_at(tail, macro_name)
+                                if args is not None:
+                                    invocation_info[key] = (macro_name, args)
+            for child in children(node):
+                visit(child)
+
+        visit(self.ast)
+        for key, nodes in grouped.items():
+            macro_name, args = invocation_info.get(key, ("", []))
+            if macro_name.upper() == "FIELDFROM" and len(args) == 4 and len(nodes) >= 2:
+                type_name, source_member, target_member = args[0], args[2], args[3]
+                # FIELDFROM is `(char *)ptr + offsetof(type, next) -
+                # offsetof(type, field)`, so its first AST node is `next`.
+                self._macro_offset_parts[nodes[0]["id"]] = (type_name, target_member)
+                self._macro_offset_parts[nodes[1]["id"]] = (type_name, source_member)
+            elif len(args) == 2:
+                # Handle simple wrappers such as FIELD_OFFSET(type, member) or
+                # OFFSET_OF(type, member), each of which expands to one offsetof.
+                type_name, member = args
+                for node in nodes:
+                    self._macro_offset_parts[node["id"]] = (type_name, member)
+
+    @staticmethod
     def _split_top_level_comma(text: str) -> tuple[str, str] | None:
         depth = 0
         quote: str | None = None
@@ -972,7 +1071,9 @@ class CToLuau:
         return None
 
     def _offsetof(self, node: dict[str, Any]) -> str:
-        parts = self._offsetof_source_parts(node)
+        parts = self._macro_offset_parts.get(node.get("id", ""))
+        if parts is None:
+            parts = self._offsetof_source_parts(node)
         if not parts:
             return self.error(node, "cannot recover offsetof type/member designator from source")
         type_name, designator = parts
@@ -1594,11 +1695,25 @@ class CToLuau:
             self.error(node, f"unsupported statement node {k}")
 
     def switch_cases(self, body: dict[str, Any]) -> None:
-        """Lower ordered case groups while preserving C fallthrough and default selection."""
-        nodes = children(body) if body.get("kind") == "CompoundStmt" else [body]
+        """Lower ordered case groups while preserving C fallthrough and default selection.
+
+        C permits case labels inside nested brace blocks within a switch. Flatten
+        only those lexical CompoundStmt containers; do not descend through if/loop
+        nodes, where doing so would change conditional execution.
+        """
+        def flatten_compounds(node: dict[str, Any]) -> list[dict[str, Any]]:
+            if node.get("kind") == "CompoundStmt":
+                flattened: list[dict[str, Any]] = []
+                for child in children(node):
+                    flattened.extend(flatten_compounds(child))
+                return flattened
+            return [node]
+
+        pending = flatten_compounds(body)
         groups: list[dict[str, Any]] = []
         current: dict[str, Any] | None = None
-        for item in nodes:
+        while pending:
+            item = pending.pop(0)
             kind = item.get("kind")
             if kind in {"CaseStmt", "DefaultStmt"}:
                 labels: list[str | None] = []
@@ -1619,7 +1734,10 @@ class CToLuau:
                 current = {"labels": labels, "body": []}
                 groups.append(current)
                 if body_node is not None:
-                    current["body"].append(body_node)
+                    # Braces immediately following a label are lexical containers,
+                    # not a control-flow boundary for switch dispatch. Expand them
+                    # so labels nested inside the block become sibling case groups.
+                    pending[0:0] = flatten_compounds(body_node)
             elif current is not None:
                 current["body"].append(item)
             else:
