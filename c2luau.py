@@ -1657,16 +1657,27 @@ class CToLuau:
                 if name == "calloc" and len(args) >= 2:
                     return f"buffer.create(({args[0]}) * ({args[1]}))"
                 return f"buffer.create({args[0] if args else '0'})"
-            if name in {
-                "free", "Z_Free",
-                "va_start", "va_end", "va_copy",
-                # Clang exposes the stdarg macros as compiler builtins in the AST.
-                # They are not runtime calls: variadic functions are backed by
-                # table.pack(...), and VAArgExpr reads from that packed list.
-                "__builtin_va_start", "__builtin_c23_va_start",
-                "__builtin_va_end", "__builtin_c23_va_end",
-                "__builtin_va_copy", "__builtin_c23_va_copy",
-            }:
+            if name in {"va_start", "__builtin_va_start", "__builtin_c23_va_start"}:
+                # `va_start(ap, last)` binds the caller's packed variadic values
+                # to the va_list object. The object is passed to v* functions,
+                # where VAArgExpr advances its own cursor.
+                if len(kids) >= 2:
+                    target = self.va_list_target(kids[1])
+                    state = "{ values = __c2luau_va, index = 0 }"
+                    return f"(function() {self.store(target, state)}; return nil end)()"
+                return "nil"
+            if name in {"va_copy", "__builtin_va_copy", "__builtin_c23_va_copy"}:
+                # va_copy creates an independent cursor over the same argument pack.
+                if len(kids) >= 3:
+                    target = self.va_list_target(kids[1])
+                    source_node = strip_implicit(kids[2])
+                    while source_node.get("kind") == "UnaryOperator" and source_node.get("opcode") == "&" and children(source_node):
+                        source_node = strip_implicit(children(source_node)[0])
+                    source = self.expr(source_node)
+                    copied = "{ values = __c2luau_source.values, index = __c2luau_source.index }"
+                    return f"(function() local __c2luau_source = {source}; {self.store(target, copied)}; return nil end)()"
+                return "nil"
+            if name in {"free", "Z_Free", "va_end", "__builtin_va_end", "__builtin_c23_va_end"}:
                 return "nil"
             if name in {"abs", "labs"}:
                 return "math.abs(" + (args[0] if args else "0") + ")"
@@ -1725,6 +1736,20 @@ class CToLuau:
         if k == "CompoundLiteralExpr" and kids:
             return self.expr(kids[0])
         if k == "VAArgExpr":
+            if kids:
+                # The va_list expression may be a function parameter (for
+                # example in vprintf), so read and advance that specific cursor
+                # rather than a function-local global variadic index. Clang may
+                # retain an explicit address-of around the list on some targets.
+                va_node = strip_implicit(kids[0])
+                while va_node.get("kind") == "UnaryOperator" and va_node.get("opcode") == "&" and children(va_node):
+                    va_node = strip_implicit(children(va_node)[0])
+                va_list = self.expr(va_node)
+                return (
+                    "(function() local __c2luau_ap = " + va_list + "; "
+                    "__c2luau_ap.index += 1; "
+                    "return __c2luau_ap.values[__c2luau_ap.index] end)()"
+                )
             return "(function() __c2luau_va_index += 1; return __c2luau_va[__c2luau_va_index] end)()"
         if k == "GNUNullExpr":
             return "nil"
@@ -1738,6 +1763,15 @@ class CToLuau:
         text = self.expr(literal)
         size = byte_array_size(typ) or len(c_literal_bytes(literal.get("value", ""))) + 1
         return f"platform.libc.chars({size}, {text})"
+
+    def va_list_target(self, node: dict[str, Any]) -> str:
+        """Return the assignable target of a C va_list argument."""
+        target = strip_implicit(node)
+        # Some Clang targets expose the builtin's first argument as &ap;
+        # va_list itself is represented by the cursor table in generated Luau.
+        while target.get("kind") == "UnaryOperator" and target.get("opcode") == "&" and children(target):
+            target = strip_implicit(children(target)[0])
+        return self.lvalue(target)
 
     def init_value(self, node: dict[str, Any]) -> str:
         if node.get("kind") == "StringLiteral" and type_is_byte_array(c_type(node)):
