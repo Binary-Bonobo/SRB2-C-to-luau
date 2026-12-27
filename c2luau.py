@@ -1393,6 +1393,27 @@ class CToLuau:
             return "0"
         return "(" + " + ".join(offset_terms) + ")"
 
+    @staticmethod
+    def _callee_function_name(node: dict[str, Any]) -> str:
+        """Find a referenced C function through every Clang callee wrapper.
+
+        Builtins can be wrapped in target-specific cast nodes (including nodes
+        that are not in strip_implicit's generic wrapper set). Looking only at
+        the immediate stripped callee therefore misses their declaration name
+        and emits a call to a nonexistent Luau global.
+        """
+        pending = [node]
+        while pending:
+            current = pending.pop()
+            ref = current.get("referencedDecl", {})
+            if ref.get("kind") == "FunctionDecl" and ref.get("name"):
+                return ref["name"]
+            # Some Clang AST forms put the name directly on a declaration ref.
+            if current.get("kind") == "DeclRefExpr" and current.get("name"):
+                return current["name"]
+            pending.extend(reversed(children(current)))
+        return ""
+
     def expr(self, node: dict[str, Any] | None) -> str:
         if not node:
             return "nil"
@@ -1636,15 +1657,14 @@ class CToLuau:
         if k == "CallExpr" and node.get("c2luauOut"):
             return self._out_call(node, True)
         if k == "CallExpr" and kids:
-            callee = strip_implicit(kids[0])
-            fn = self.expr(kids[0])
             args = [
                 ("nil" if type_is_pointer(c_type(x)) and is_null_pointer_value(x) else self.expr(x))
                 for x in kids[1:]
             ]
-            name = ""
-            if callee.get("kind") == "DeclRefExpr":
-                name = callee.get("referencedDecl", {}).get("name", "")
+            # Do not assume the callee becomes a bare DeclRefExpr after the
+            # standard implicit-cast wrappers are stripped. Clang wraps some
+            # builtins in target-specific function-pointer cast nodes.
+            name = self._callee_function_name(kids[0])
             if name in {"FixedMul", "FixedDiv"} and len(args) == 2:
                 return f"platform.system.{ 'fixedMul' if name == 'FixedMul' else 'fixedDiv' }({args[0]}, {args[1]})"
             if name == "FixedInt" and args:
@@ -1679,6 +1699,7 @@ class CToLuau:
                 return "nil"
             if name in {"free", "Z_Free", "va_end", "__builtin_va_end", "__builtin_c23_va_end"}:
                 return "nil"
+            fn = self.expr(kids[0])
             if name in {"abs", "labs"}:
                 return "math.abs(" + (args[0] if args else "0") + ")"
             if name in {"sqrt", "sqrtf"}:
