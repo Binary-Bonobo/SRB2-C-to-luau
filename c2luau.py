@@ -766,6 +766,10 @@ class CToLuau:
         self.global_types = global_types
         self.known_functions = known_functions
         self.defined_functions = defined_functions or set()
+        # Non-static functions defined in this translation unit have a concrete
+        # shared.__impl_* implementation in this module. Calls within the same
+        # module can use it directly instead of depending on a registry wrapper.
+        self.unit_function_names: set[str] = set()
         self.records = records
         self.record_names = set(records)
         self.strict = strict
@@ -1493,6 +1497,8 @@ class CToLuau:
                     return "platform.system." + ("fixedMul" if name == "FixedMul" else "fixedDiv")
                 if name not in self.defined_functions and name.startswith(EXTERNAL_PLATFORM_PREFIXES):
                     return f"platform.compat[{luau_string(name)}]"
+                if name in self.unit_function_names:
+                    return "shared.__impl_" + clean_name(name)
                 if name in self.known_functions:
                     return "shared." + clean_field(name)
             return self.ident(name)
@@ -1764,8 +1770,12 @@ class CToLuau:
                 return f"platform.system.{name}({', '.join(args)})"
             if name not in self.defined_functions and name.startswith(EXTERNAL_PLATFORM_PREFIXES):
                 return f"platform.compat[{luau_string(name)}]({', '.join(args)})"
+            if name in self.unit_function_names:
+                # This module emits the implementation before runtime calls can
+                # execute. Use it directly: the shared trampoline is only needed
+                # for calls crossing translation-unit/module boundaries.
+                return f"shared.__impl_{clean_name(name)}({', '.join(args)})"
             if name in self.known_functions and name not in self.static_names:
-                # Always go through the shared trampoline so cross-module definition order is safe.
                 return f"shared.{clean_field(name)}({', '.join(args)})"
             return f"{fn}({', '.join(args)})"
         if k in {"UnaryExprOrTypeTraitExpr"}:
@@ -2352,6 +2362,10 @@ class CToLuau:
                     decls.append(n)
         # Declare translation-unit-local functions before any body, including forward calls.
         funcs = [n for n in decls if n.get("kind") == "FunctionDecl"]
+        self.unit_function_names = {
+            n.get("name") for n in funcs
+            if n.get("name") and n.get("storageClass") != "static"
+        }
         static_funcs = [n.get("name") for n in funcs if n.get("storageClass") == "static" and n.get("name")]
         for name in static_funcs:
             self.static_names.add(name)
