@@ -16,6 +16,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 import textwrap
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -538,7 +539,7 @@ class ClangFrontend:
                 self.record_sizes_by_tag[tag] = size
                 self.record_field_offsets_by_tag[tag] = fields
 
-    def parse(self, path: Path) -> dict[str, Any]:
+    def parse(self, path: Path, *, ast_cache_path: Path | None = None) -> dict[str, Any]:
         cmd = [self.clang, "-std=gnu2x", "-fsyntax-only", "-Wno-everything", "-Wno-error",
                "-ferror-limit=0", "-Xclang", "-fdump-record-layouts-complete",
                "-Xclang", "-ast-dump=json"]
@@ -614,6 +615,9 @@ class ClangFrontend:
                 ast_text = proc.stdout
             if layout_text:
                 self._collect_record_layouts(layout_text)
+            if ast_cache_path is not None:
+                ast_cache_path.parent.mkdir(parents=True, exist_ok=True)
+                ast_cache_path.write_text(ast_text, encoding="utf-8")
             return json.loads(ast_text)
         except json.JSONDecodeError as e:
             raise TranslationError(f"Clang returned invalid AST JSON for {path}: {e}") from e
@@ -732,7 +736,7 @@ class OutParams:
 
 
 LIBC = {"strlen", "strcmp", "strncmp", "strcasecmp", "strncasecmp", "stricmp", "strnicmp", "strcpy", "strncpy", "strcat",
-        "strncat", "strlcpy", "strlcat", "strchr", "strrchr", "strstr", "strdup", "strtok", "sprintf", "snprintf", "vsprintf", "sscanf",
+        "strncat", "strlcpy", "strlcat", "strchr", "strrchr", "strstr", "strdup", "strtok", "sprintf", "snprintf", "vsprintf", "sscanf", "fputs", "fflush",
         "atoi", "toupper", "tolower", "isspace", "isdigit", "isalpha", "isalnum", "isupper", "islower", "isprint", "ispunct"}
 
 
@@ -1414,7 +1418,11 @@ class CToLuau:
             ref_name = ref.get("name") if isinstance(ref, dict) else None
             if ref_name in varargs_builtins:
                 return ref_name
-            if isinstance(ref, dict) and ref.get("kind") == "FunctionDecl" and ref_name:
+            if isinstance(ref, dict) and ref_name:
+                # Builtins and target-specific declarations are not always tagged
+                # FunctionDecl. The call-site lowering below only applies special
+                # mappings to known C/runtime names; other names remain ordinary
+                # indirect calls, so accepting any referenced declaration is safe.
                 return ref_name
             # Some Clang AST forms put the name directly on a declaration ref.
             direct_name = current.get("name")
@@ -2643,6 +2651,16 @@ function libc.vsprintf(d, fmt, ap)
     write(d, t)
     return #t
 end
+-- Roblox has no C FILE* stream. Debug-file writes are therefore routed to
+-- the output console instead of becoming unresolved bare function calls.
+function libc.fputs(s, stream)
+    local text = read(s)
+    print(text)
+    return 0
+end
+function libc.fflush(stream)
+    return 0
+end
 
 local function assign(ref: any, value: number)
     if ref.__c2luau_ref then ref.set(value) else ref.value = value end
@@ -3447,6 +3465,10 @@ def main() -> int:
     if frontend.compile_commands_path:
         print(f"Using compilation database: {frontend.compile_commands_path.relative_to(root) if frontend.compile_commands_path.is_relative_to(root) else frontend.compile_commands_path}", file=sys.stderr)
     parse_failures: list[dict[str, str]] = []
+    ast_cache_temp = tempfile.TemporaryDirectory(prefix="c2luau-ast-cache-")
+    ast_cache_root = Path(ast_cache_temp.name)
+    ast_cache_paths: dict[Path, Path] = {}
+    metadata_started = time.perf_counter()
     records: dict[str, Record] = {}
     globals_: set[str] = set()
     global_types: dict[str, str] = {}
@@ -3457,8 +3479,10 @@ def main() -> int:
     # Metadata pass is per-translation-unit to keep peak memory bounded on SRB2 headers.
     for i, source in enumerate(sources, 1):
         try:
+            file_started = time.perf_counter()
             print(f"[{i}/{len(sources)}] Clang metadata {source.relative_to(root)}", file=sys.stderr)
-            ast = frontend.parse(source)
+            cache_path = ast_cache_root / f"{i:05d}.json"
+            ast = frontend.parse(source, ast_cache_path=cache_path)
             recs, globs, gtypes, functions = collect_records_and_symbols(root, [(source, ast)])
             for top_level in children(ast):
                 if top_level.get("kind") == "FunctionDecl" and top_level.get("name") and top_level.get("storageClass") != "static" and any(x.get("kind") == "CompoundStmt" for x in children(top_level)):
@@ -3469,13 +3493,17 @@ def main() -> int:
                 records.setdefault(record_name, record)
             globals_.update(globs); global_types.update(gtypes); funcs.update(functions)
             parsed_sources.append(source)
+            ast_cache_paths[source.resolve()] = cache_path
             out_params.collect(ast, source.relative_to(root).as_posix())
             del ast
+            print(f"    metadata complete in {time.perf_counter() - file_started:.2f}s", file=sys.stderr)
         except TranslationError as e:
             parse_failures.append({"source": str(source.relative_to(root)), "error": str(e)})
             print(str(e), file=sys.stderr)
             if not args.continue_on_parse_error:
                 raise
+
+    print(f"Metadata pass complete in {time.perf_counter() - metadata_started:.1f}s", file=sys.stderr)
 
     # Attach target-ABI field offsets and sizes collected from Clang's record-layout
     # dump. This enables compile-time offsetof lowering without guessing C packing.
@@ -3500,8 +3528,12 @@ def main() -> int:
         write_platform(out_root, records, frontend)
 
     diagnostics: list[dict[str, Any]] = []
+    emit_started = time.perf_counter()
     for i, source in enumerate(parsed_sources, 1):
-        ast = frontend.parse(source)
+        file_started = time.perf_counter()
+        cache_path = ast_cache_paths[source.resolve()]
+        with cache_path.open("r", encoding="utf-8") as cached_ast:
+            ast = json.load(cached_ast)
         rel = source.relative_to(root)
         out = out_root / rel.with_suffix(".luau")
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -3510,8 +3542,10 @@ def main() -> int:
         text, errors = unit.generate()
         out.write_text(text, encoding="utf-8")
         diagnostics.append({"source": str(source.relative_to(root)), "output": str(out.relative_to(out_root)), "unsupported_nodes": len(errors), "diagnostics": errors})
-        print(f"[{i}/{len(parsed_sources)}] wrote {out.relative_to(out_root)} ({len(errors)} diagnostics)", file=sys.stderr)
+        print(f"[{i}/{len(parsed_sources)}] wrote {out.relative_to(out_root)} ({len(errors)} diagnostics) in {time.perf_counter() - file_started:.2f}s", file=sys.stderr)
         del ast
+
+    print(f"Emission pass complete in {time.perf_counter() - emit_started:.1f}s; total translation time {time.perf_counter() - metadata_started:.1f}s", file=sys.stderr)
 
     report = {
         "compiler": "c2luau-clang-ast",
