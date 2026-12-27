@@ -2235,11 +2235,18 @@ class CToLuau:
             self.emit(f"local {clean_name(name)}")
         if static_globals:
             self.emit()
+        # Assign function bodies before evaluating global initializers. C permits
+        # file-scope objects to hold pointers to static functions defined later
+        # in the translation unit (for example console variable callbacks).
+        # Emitting those initializers first captured the still-nil local function
+        # slot and caused a nil call when the callback was invoked at startup.
+        for n in funcs:
+            self.function(n)
+        if funcs:
+            self.emit()
         for n in globals_:
             self.global_decl(n)
         if globals_: self.emit()
-        for n in funcs:
-            self.function(n)
         if self.errors:
             self.emit()
             self.emit("-- Translation diagnostics:")
