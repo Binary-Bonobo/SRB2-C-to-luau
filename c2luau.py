@@ -516,10 +516,10 @@ class ClangFrontend:
                 field_match = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*\d+)?$", field_text)
                 if field_match:
                     fields[field_match.group(1)] = int(match.group(1))
-            if name.startswith("(unnamed at "):
+            if "(unnamed at " in name:
                 loc = re.search(r"\(unnamed at (.*):(\d+):\d+\)", name)
                 if loc:
-                    layout_path = Path(loc.group(1)).resolve()
+                    layout_path = (self.root / loc.group(1)).resolve()
                     try:
                         layout_name = layout_path.relative_to(self.root).as_posix()
                     except ValueError:
@@ -1469,9 +1469,11 @@ class CToLuau:
         if k in {"UnaryExprOrTypeTraitExpr"}:
             name = node.get("name")
             if name == "sizeof":
-                t = node.get("argType", {}).get("qualType", "")
+                arg_type = node.get("argType", {})
+                t = arg_type.get("desugaredQualType") or arg_type.get("qualType", "")
                 if not t and kids:
-                    t = c_type(kids[0])
+                    operand = strip_implicit(kids[0]).get("type", {})
+                    t = operand.get("desugaredQualType") or operand.get("qualType", "")
                 return f"platform.system.sizeof({luau_string(t)})"
             return self.error(node, f"unsupported unary type trait {name}")
         if k == "InitListExpr":
@@ -2471,12 +2473,22 @@ function System.waitTick() RunService.Heartbeat:Wait() end
 function System.sizeof(cType: string): number
     local normalized = string.gsub(cType, "^const%s+", "")
     local size = sizes[normalized] or sizes[string.gsub(normalized, "%s+", "")]
+    if size == nil and string.match(normalized, "^enum [%w_]+$") then return 4 end
     if size ~= nil then return size end
     if string.find(normalized, "%*") then return 8 end
     local base, dimensions = string.match(normalized, "^(.-)%s*(%b[])%s*$")
     if base and dimensions then
         local count = tonumber(string.match(dimensions, "%d+"))
         if count then return System.sizeof(base) * count end
+    end
+    local file, line = string.match(normalized, "%(unnamed.- at (.-):(%d+):%d+%)$")
+    if file then
+        repeat
+            local replaced
+            file, replaced = string.gsub(file, "[^/]+/%.%./", "", 1)
+        until replaced == 0
+        local anonymous = sizes["@" .. file .. ":" .. line]
+        if anonymous then return anonymous end
     end
     error("sizeof is not registered for C type: " .. cType)
 end
@@ -2602,6 +2614,17 @@ return System
             if size is not None:
                 size_map[name] = size
                 size_map[("union " if rec.union else "struct ") + name] = size
+    if frontend:
+        # Anonymous structs and unions are only identified by where they are declared.
+        for (file, line), size in frontend.record_sizes_by_loc.items():
+            size_map[f"@{file}:{line}"] = size
+    for bits in (8, 16, 32, 64):
+        size_map[f"int{bits}_t"] = size_map[f"uint{bits}_t"] = bits // 8
+    size_map.update({"bool": 1, "_Bool": 1, "signed char": 1, "pthread_mutex_t": 40, "pthread_cond_t": 48})
+    if frontend:
+        for tag, size in frontend.record_sizes_by_tag.items():
+            for name in (tag, "struct " + tag, "union " + tag):
+                size_map.setdefault(name, size)
     size_entries = ", ".join(f"[{luau_string(name)}] = {size}" for name, size in sorted(size_map.items()))
     system_path = p / "system.luau"
     system_text = system_path.read_text(encoding="utf-8")
