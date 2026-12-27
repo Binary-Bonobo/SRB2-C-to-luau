@@ -8,6 +8,7 @@ by Clang. Unsupported constructs are reported instead of silently rewritten.
 from __future__ import annotations
 
 import argparse
+import faulthandler
 import dataclasses
 import json
 import os
@@ -25,6 +26,19 @@ from typing import Any, Iterable
 
 class TranslationError(RuntimeError):
     pass
+
+
+# Detailed per-function diagnostics go to a file only when explicitly enabled.
+# Writing and flushing hundreds/thousands of lines to captured stderr can block
+# build runners whose parent process does not drain the pipe continuously.
+_DETAIL_TRACE = None
+
+
+def trace_detail(message: str) -> None:
+    stream = _DETAIL_TRACE
+    if stream is not None:
+        stream.write(message + "\n")
+        stream.flush()
 
 
 LUAU_KEYWORDS = {"and", "break", "do", "else", "elseif", "end", "false", "for", "function", "if", "in", "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while", "continue", "export", "type"}
@@ -2211,10 +2225,10 @@ class CToLuau:
         if not body: return
         phase_started = time.perf_counter()
         self.collect_address_taken(body)
-        print(f"            {name}: address-taken scan {time.perf_counter() - phase_started:.2f}s", file=sys.stderr, flush=True)
+        trace_detail(f"            {name}: address-taken scan {time.perf_counter() - phase_started:.2f}s")
         phase_started = time.perf_counter()
         labels = self.collect_labels(body)
-        print(f"            {name}: label scan {time.perf_counter() - phase_started:.2f}s", file=sys.stderr, flush=True)
+        trace_detail(f"            {name}: label scan {time.perf_counter() - phase_started:.2f}s")
         self.goto_enabled = bool(labels)
         storage = node.get("storageClass", "")
         if name in {"FixedMul", "FixedDiv"}:
@@ -2252,9 +2266,9 @@ class CToLuau:
                     self.emit(f"local {clean_name(pname)} = {{ value = {clean_name(pname)} }}")
             self.out_returns = [clean_name(x) for x in node.get("c2luauReturns", [])]
             body_started = time.perf_counter()
-            print(f"            {name}: statement emission started", file=sys.stderr, flush=True)
+            trace_detail(f"            {name}: statement emission started")
             self.stmt(body)
-            print(f"            {name}: statement emission completed in {time.perf_counter() - body_started:.2f}s", file=sys.stderr, flush=True)
+            trace_detail(f"            {name}: statement emission completed in {time.perf_counter() - body_started:.2f}s")
             if self.out_returns:
                 self.emit(f"do return nil, {', '.join(self.out_returns)} end")
             self.out_returns = []
@@ -2363,21 +2377,21 @@ class CToLuau:
         # in the translation unit (for example console variable callbacks).
         # Emitting those initializers first captured the still-nil local function
         # slot and caused a nil call when the callback was invoked at startup.
-        print(f"        emitting {len(funcs)} functions and {len(globals_)} globals", file=sys.stderr, flush=True)
+        trace_detail(f"        emitting {len(funcs)} functions and {len(globals_)} globals")
         for function_index, n in enumerate(funcs, 1):
             function_name = n.get("name") or f"<anonymous-{function_index}>"
             function_started = time.perf_counter()
-            print(f"        [function {function_index}/{len(funcs)}] start {function_name}", file=sys.stderr, flush=True)
+            trace_detail(f"        [function {function_index}/{len(funcs)}] start {function_name}")
             self.function(n)
-            print(f"        [function {function_index}/{len(funcs)}] done {function_name} in {time.perf_counter() - function_started:.2f}s", file=sys.stderr, flush=True)
+            trace_detail(f"        [function {function_index}/{len(funcs)}] done {function_name} in {time.perf_counter() - function_started:.2f}s")
         if funcs:
             self.emit()
         for global_index, n in enumerate(globals_, 1):
             global_name = n.get("name") or f"<anonymous-global-{global_index}>"
             global_started = time.perf_counter()
-            print(f"        [global {global_index}/{len(globals_)}] start {global_name}", file=sys.stderr, flush=True)
+            trace_detail(f"        [global {global_index}/{len(globals_)}] start {global_name}")
             self.global_decl(n)
-            print(f"        [global {global_index}/{len(globals_)}] done {global_name} in {time.perf_counter() - global_started:.2f}s", file=sys.stderr, flush=True)
+            trace_detail(f"        [global {global_index}/{len(globals_)}] done {global_name} in {time.perf_counter() - global_started:.2f}s")
         if globals_: self.emit()
         if self.errors:
             self.emit()
@@ -3474,11 +3488,17 @@ def main() -> int:
     ap.add_argument("--no-rbxmx", action="store_true", help="Disable the default Roblox .rbxmx model export")
     ap.add_argument("--no-startup-local-script", action="store_true", help="Do not include the generated client game launcher")
     ap.add_argument("--startup-script-name", default="StartSRB2", help="Name of the generated Roblox LocalScript")
+    ap.add_argument("--trace-functions", action="store_true", help="Write detailed per-function timings and stall stack dumps to <out>/c2luau-function-trace.log")
     args = ap.parse_args()
 
     root = args.root.resolve()
     out_root = args.out if args.out.is_absolute() else root / args.out
     out_root.mkdir(parents=True, exist_ok=True)
+    global _DETAIL_TRACE
+    if args.trace_functions:
+        trace_path = out_root / "c2luau-function-trace.log"
+        _DETAIL_TRACE = trace_path.open("w", encoding="utf-8", buffering=1)
+        print(f"Detailed function trace: {trace_path}", file=sys.stderr, flush=True)
     src_dir = args.source_dir if args.source_dir.is_absolute() else root / args.source_dir
     if args.files:
         sources = [((root / f).resolve() if not Path(f).is_absolute() else Path(f).resolve()) for f in args.files]
@@ -3585,7 +3605,16 @@ def main() -> int:
         unit = CToLuau(root, ast, source, out_root, all_symbols, global_types, funcs, records, args.strict, defined_functions)
         print(f"    translator indexing in {time.perf_counter() - phase_started:.2f}s", file=sys.stderr, flush=True)
         phase_started = time.perf_counter()
-        text, errors = unit.generate()
+        # Detailed per-function traces and periodic Python stack dumps are opt-in
+        # and go to a dedicated file, never the build runner's captured stderr.
+        if _DETAIL_TRACE is not None:
+            trace_detail(f"\n=== {rel.as_posix()} Luau emission ===")
+            faulthandler.dump_traceback_later(15, repeat=True, file=_DETAIL_TRACE)
+        try:
+            text, errors = unit.generate()
+        finally:
+            if _DETAIL_TRACE is not None:
+                faulthandler.cancel_dump_traceback_later()
         print(f"    Luau emission in {time.perf_counter() - phase_started:.2f}s ({len(text) / (1024 * 1024):.1f} MiB output)", file=sys.stderr, flush=True)
         phase_started = time.perf_counter()
         out.write_text(text, encoding="utf-8")
