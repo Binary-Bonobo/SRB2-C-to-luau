@@ -3812,8 +3812,46 @@ def static_ref(self, node):
     return None
 
 
+def number_array(t):
+    """Length of a one-dimensional array of numbers, else None."""
+    m = re.fullmatch(r"(.+?)\s*\[(\d+)\]", t.strip())
+    if m and (info(m.group(1)) or m.group(1) in {"float", "double"}) and info(m.group(1)) != (8, False) \
+            and "char" not in m.group(1):
+        return int(m.group(2))
+    return None
+
+
+_default_for_type = C.default_for_type
+
+
+def default_for_type(self, t):
+    n = number_array(t)
+    return f"table.create({n}, 0)" if n else _default_for_type(self, t)
+
+
+C.default_for_type = default_for_type
+
+
 def lvalue(self, node):
     return static_ref(self, node) or _lvalue(self, node)
+
+
+def hoist(self, node, pre):
+    """Copy an lvalue, moving each side-effecting operand into a temporary."""
+    kids = []
+    for kid in children(node):
+        if not self._expression_has_side_effects(kid):
+            kids.append(kid)
+        elif strip(kid).get("kind") in {"MemberExpr", "ArraySubscriptExpr"}:
+            kids.append(hoist(self, kid, pre))
+        else:
+            self.temps += 1
+            name = f"__t{self.temps}"
+            pre.append(f"local {name} = {self.expr(kid)}")
+            kids.append({"kind": "DeclRefExpr", "type": kid.get("type", {}),
+                         "referencedDecl": {"name": name, "kind": "VarDecl"}})
+            self.locals.add(name)
+    return {**node, "inner": kids}
 
 
 def lower_update(self, node):
@@ -3825,11 +3863,12 @@ def lower_update(self, node):
     unary = op in {"++", "--"}
     if unary:
         op = op[0] + "="
+    pre = []
     if self._expression_has_side_effects(left):
-        self.error(node, "assignment target has side effects and may be evaluated twice")
+        left = hoist(self, left, pre)
     lv = self.lvalue(left)
     r = "1" if unary else self.expr(kids[1])
-    stmts, old = [], None
+    stmts, old = pre, None
     if unary and node.get("isPostfix"):
         old = "__old"
         stmts.append(f"local __old = {lv}")
@@ -3877,6 +3916,16 @@ def expr(self, node):
         stmts, lv, old = lower_update(self, node)
         return f"(function() {'; '.join(stmts)}; return {old or lv} end)()"
     k, op, kids, t = node.get("kind"), node.get("opcode"), children(node), c_type(node)
+    n = number_array(t) if k == "InitListExpr" else None
+    if n:
+        # C zero-fills whatever the initializer leaves out.
+        items = [x for x in node.get("array_filler", [])[1:]] or kids
+        values = [self.expr(x) for x in items if x.get("kind") != "ImplicitValueInitExpr"]
+        if len(values) == len(items) and len(values) == n:
+            return "{" + ", ".join(values) + "}"
+        fill = [f"t[{i}] = {self.expr(x)}" for i, x in enumerate(items, 1)
+                if x.get("kind") != "ImplicitValueInitExpr"]
+        return f"(function() local t = table.create({n}, 0); {'; '.join(fill)}; return t end)()"
     if k == "BinaryOperator" and op == "*" and info(t):
         return wrap(multiply(self.expr(kids[0]), self.expr(kids[1]), t), t)
     text = _expr(self, node)
@@ -3909,7 +3958,7 @@ def expression_statement(self, node):
         if is_update(inner):
             stmts, _, old = lower_update(self, inner)
             if old:
-                stmts = stmts[1:]  # postfix value is unused
+                stmts = [x for x in stmts if not x.startswith("local __old =")]
             text = "; ".join(stmts)
             return f"do {text} end" if len(stmts) > 1 or text.startswith(("(", "local")) else text
     return _exprstmt(self, node)
@@ -3930,6 +3979,8 @@ def stmt_raw(self, node):
     k, kids = node.get("kind"), children(node)
     if is_update(node):
         self.emit(expression_statement(self, node))
+    elif self.goto_enabled and k in {"IfStmt", "WhileStmt", "ForStmt", "DoStmt"}:
+        goto_branch(self, node)
     elif k == "BreakStmt":
         self.emit("do break end")
     elif k == "ContinueStmt":
@@ -3991,6 +4042,10 @@ def switch_cases(self, body):
     if default:
         self.emit(f"if __switch_entry == nil then __switch_entry = {default} end")
     for i, (_, stmts) in enumerate(groups, 1):
+        inside = pending_in({"inner": stmts}) if self.goto_enabled else ""
+        if inside:
+            self.emit(f"if {inside} then __switch_entry = {i} end")
+    for i, (_, stmts) in enumerate(groups, 1):
         if stmts:
             self.emit(f"if __switch_entry and __switch_entry <= {i} then")
             with self.block():
@@ -4005,17 +4060,100 @@ def decl_stmt(self, node):
     _decl(self, {**node, "inner": keep})
 
 
-_stmt = C.stmt
+def labels(n):
+    return sorted({x.get("name") for x in walk(n or {}) if x.get("kind") == "LabelStmt"})
+
+
+def pending_in(n):
+    return " or ".join(f"__goto_label == {base.luau_string(x)}" for x in labels(n))
+
+
+def enter(n, normal="__goto_label == nil"):
+    inside = pending_in(n)
+    return f"({normal}) or {inside}" if inside else normal
 
 
 def stmt(self, node):
-    # A C local stays visible after a label, so never bury it in a goto guard.
-    if self.goto_enabled and node.get("kind") == "DeclStmt":
-        if any(self._expression_has_side_effects(d) for d in children(node)):
-            self.error(node, "initializer with side effects in a goto function would run while skipping")
+    if not self.goto_enabled or node.get("kind") == "LabelStmt":
         self._stmt_raw(node)
         return
-    _stmt(self, node)
+    if node is self.fn_body:
+        names = sorted({base.clean_name(d["name"]) for d in walk(node)
+                        if d.get("kind") in {"VarDecl", "EnumConstantDecl"} and d.get("name")
+                        and d.get("storageClass") not in {"static", "extern"}})
+        if names:
+            self.emit("local " + ", ".join(names))
+        self.emit("while true do")
+        with self.block():
+            self._stmt_raw(node)
+            self.emit("if __goto_label == nil then break end")
+        self.emit("end")
+        return
+    self.emit(f"if {enter(node)} then")
+    with self.block():
+        if node.get("kind") == "DeclStmt":
+            # Declared at the top of the function, so only assign here.
+            start = len(self.lines)
+            self._stmt_raw(node)
+            self.lines[start:] = [re.sub(r"^(\s*)local (?!__)(\w+ =)", r"\1\2", x) for x in self.lines[start:]]
+        else:
+            self._stmt_raw(node)
+    self.emit("end")
+
+
+def goto_branch(self, node):
+    """if/while/for/do inside a function that uses goto."""
+    k, kids = node["kind"], children(node)
+    if k == "IfStmt":
+        o = int(bool(node.get("hasInit"))) + int(bool(node.get("hasVar")))
+        cond, then = kids[o], kids[o + 1]
+        other = kids[o + 2] if len(kids) > o + 2 else None
+        self.emit(f"if {enter(then, f'__goto_label == nil and ({self.truth(cond)})')} then")
+        with self.block():
+            self.stmt(then)
+        if other:
+            self.emit(f"elseif {enter(other)} then")
+            with self.block():
+                self.stmt(other)
+        self.emit("end")
+        return
+    inc = None
+    if k == "ForStmt":
+        slots = kids + [{"kind": "NullStmt"}] * (5 - len(kids))
+        init, _, cond, step, body = slots[:5]
+        if init.get("kind") != "NullStmt":
+            self.emit("if __goto_label == nil then")
+            with self.block():
+                if init.get("kind") == "DeclStmt":
+                    start = len(self.lines)
+                    self.decl_stmt(init)
+                    self.lines[start:] = [re.sub(r"^(\s*)local (?!__)(\w+ =)", r"\1\2", x) for x in self.lines[start:]]
+                else:
+                    self._emit_expression_statement(init)
+            self.emit("end")
+        if step.get("kind") != "NullStmt":
+            text = self._expression_statement(step)
+            inc = f"if __goto_label == nil then {text} end" if text else None
+    elif k == "WhileStmt":
+        cond, body = kids[0], kids[1]
+    else:
+        body, cond = kids[0], kids[1]
+    test = "true" if cond.get("kind") == "NullStmt" else self.truth(cond)
+    self.emit("repeat" if k == "DoStmt" else f"while {enter(body, f'__goto_label == nil and ({test})')} do")
+    with self.block():
+        self.control_stack.append("loop")
+        self.loop_contexts.append(("for" if inc else "loop", inc))
+        self.stmt(body)
+        self.loop_contexts.pop()
+        self.control_stack.pop()
+        if inc:
+            self.emit(inc)
+    if k == "DoStmt":
+        inside = pending_in(body)
+        leave = f"__goto_label ~= nil and not ({inside})" if inside else "__goto_label ~= nil"
+        self.emit(f"until (__goto_label == nil and not ({test})) or ({leave})")
+    else:
+        self.emit("end")
 
 
 def walk(n):
@@ -4045,27 +4183,16 @@ def function(self, node):
                 self.st_map[d["id"]] = "__st." + key
         # Clang's JSON links goto to label by id, not by name.
         names = {n.get("declId"): n.get("name") for n in nodes if n.get("kind") == "LabelStmt"}
-        top = set()
-        for s in children(body):
-            while s.get("kind") == "LabelStmt":
-                top.add(s.get("declId"))
-                s = children(s)[-1] if children(s) else {}
-        seen = set()
         for n in nodes:
-            if n.get("kind") == "LabelStmt":
-                seen.add(n.get("declId"))
-            elif n.get("kind") == "GotoStmt":
-                target = n.get("targetLabelDeclId")
-                n["name"] = names.get(target, "_unknown_label")
-                if target in seen:
-                    self.error(n, "backward goto is unsupported; port this function by hand")
-                elif target not in top:
-                    self.error(n, "goto into a nested block is unsupported; port this function by hand")
+            if n.get("kind") == "GotoStmt":
+                n["name"] = names.get(n.get("targetLabelDeclId"), "_unknown_label")
+        self.fn_body = body
     _function(self, node)
 
 
 def generate(self):
     self.st_map, self.st_count, self.continue_used = {}, 0, []
+    self.temps, self.fn_body = 0, None
     text, errors = _generate(self)
     if self.st_count:
         text = re.sub(r"(local types = require\([^\n]*\n)", r"\1local __st = {}\n", text, count=1)
