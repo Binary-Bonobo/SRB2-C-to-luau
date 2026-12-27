@@ -2852,11 +2852,50 @@ function Compat.I_Sleep(milliseconds: number) task.wait(math.max(milliseconds, 0
 function Compat.I_WaitVBL(count: number?)
     for _ = 1, math.max(count or 1, 1) do RunService.Heartbeat:Wait() end
 end
-function Compat.I_Error(formatString: string, ...): never
-    error(string.format(formatString, ...), 2)
+-- C printf-style output can receive C strings as buffers or pointer slices.
+-- Convert only %s operands at this logging/error boundary; engine string and
+-- buffer operations elsewhere remain native and allocation-free.
+local function cString(value: any): string
+    if value == nil then return "(null)" end
+    if type(value) == "string" then return value end
+    local b: buffer
+    local offset: number
+    if typeof(value) == "buffer" then
+        b, offset = value, 0
+    elseif type(value) == "table" and typeof(value.buf) == "buffer" then
+        b, offset = value.buf, value.off or 0
+    else
+        return tostring(value)
+    end
+    local raw = buffer.tostring(b)
+    local firstNul = string.find(raw, "\\0", offset + 1, true)
+    return string.sub(raw, offset + 1, if firstNul then firstNul - 1 else #raw)
 end
-function Compat.I_OutputMsg(formatString: string, ...)
-    print(string.format(formatString, ...))
+local function formatOutput(formatString: any, ...): string
+    local fmt = if type(formatString) == "string" then formatString else cString(formatString)
+    -- Keep non-string formatting on the native Luau fast path with no table pack.
+    if not string.find(fmt, "%s", 1, true) then
+        return string.format(fmt, ...)
+    end
+    local args = table.pack(...)
+    local argumentIndex = 0
+    for _, width, precision, kind in string.gmatch(fmt, "%%([-+ #0]*)([%d*]*)(%.?[%d*]*)[hlzjt]*([%a%%])") do
+        if kind ~= "%" then
+            if width == "*" then argumentIndex += 1 end
+            if precision == ".*" then argumentIndex += 1 end
+            argumentIndex += 1
+            if kind == "s" then
+                args[argumentIndex] = cString(args[argumentIndex])
+            end
+        end
+    end
+    return string.format(fmt, table.unpack(args, 1, args.n))
+end
+function Compat.I_Error(formatString: any, ...): never
+    error(formatOutput(formatString, ...), 2)
+end
+function Compat.I_OutputMsg(formatString: any, ...)
+    print(formatOutput(formatString, ...))
 end
 function Compat.I_StartSound(...): number return 0 end
 function Compat.I_StopSound(...) end
