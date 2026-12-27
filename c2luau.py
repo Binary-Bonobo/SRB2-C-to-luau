@@ -1410,6 +1410,20 @@ class CToLuau:
         if k == "DeclRefExpr":
             ref = node.get("referencedDecl", {})
             name = ref.get("name", node.get("name", "_unknown"))
+            if ref.get("kind") == "FunctionDecl":
+                # A C function used as a value (most importantly in callback
+                # tables/struct initializers) must resolve to its function object,
+                # not to an undeclared Luau local with the C function's name.
+                # Static functions are module-local; external functions use the
+                # shared registry trampoline so cross-module definition order is safe.
+                if name in self.static_names:
+                    return self.static_target(name)
+                if name in {"FixedMul", "FixedDiv"}:
+                    return "platform.system." + ("fixedMul" if name == "FixedMul" else "fixedDiv")
+                if name not in self.defined_functions and name.startswith(EXTERNAL_PLATFORM_PREFIXES):
+                    return f"platform.compat[{luau_string(name)}]"
+                if name in self.known_functions:
+                    return "shared." + clean_field(name)
             return self.ident(name)
         if k in {"IntegerLiteral", "CharacterLiteral"}:
             v = node.get("value", "0")
@@ -1453,6 +1467,8 @@ class CToLuau:
                 if target.get("kind") == "DeclRefExpr":
                     ref = target.get("referencedDecl", {})
                     name = ref.get("name", "value")
+                    if ref.get("kind") == "FunctionDecl":
+                        return self.expr(target)
                     if name in self.boxed_locals and name in self.locals:
                         return clean_name(name)
                 if target.get("kind") == "ArraySubscriptExpr" and self.is_byte_subscript(target):
