@@ -1397,20 +1397,33 @@ class CToLuau:
     def _callee_function_name(node: dict[str, Any]) -> str:
         """Find a referenced C function through every Clang callee wrapper.
 
-        Builtins can be wrapped in target-specific cast nodes (including nodes
-        that are not in strip_implicit's generic wrapper set). Looking only at
-        the immediate stripped callee therefore misses their declaration name
-        and emits a call to a nonexistent Luau global.
+        Clang's C23 varargs builtins are not consistently represented as an
+        ordinary FunctionDecl in every frontend version. Recognize their exact
+        builtin spellings even when the reference node carries a different
+        declaration kind, and search through all target-specific cast wrappers.
         """
+        varargs_builtins = {
+            "va_start", "__builtin_va_start", "__builtin_c23_va_start",
+            "va_copy", "__builtin_va_copy", "__builtin_c23_va_copy",
+            "va_end", "__builtin_va_end", "__builtin_c23_va_end",
+        }
         pending = [node]
         while pending:
             current = pending.pop()
             ref = current.get("referencedDecl", {})
-            if ref.get("kind") == "FunctionDecl" and ref.get("name"):
-                return ref["name"]
+            ref_name = ref.get("name") if isinstance(ref, dict) else None
+            if ref_name in varargs_builtins:
+                return ref_name
+            if isinstance(ref, dict) and ref.get("kind") == "FunctionDecl" and ref_name:
+                return ref_name
             # Some Clang AST forms put the name directly on a declaration ref.
-            if current.get("kind") == "DeclRefExpr" and current.get("name"):
-                return current["name"]
+            direct_name = current.get("name")
+            if current.get("kind") == "DeclRefExpr" and direct_name:
+                return direct_name
+            # Newer builtin AST nodes may expose the builtin spelling on the
+            # node itself rather than under referencedDecl.
+            if direct_name in varargs_builtins:
+                return direct_name
             pending.extend(reversed(children(current)))
         return ""
 
