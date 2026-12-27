@@ -50,6 +50,24 @@ def luau_string(s: str) -> str:
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r") + '"'
 
 
+def c_literal_bytes(lit: str) -> bytes:
+    """Decode Clang's quoted C string spelling into the bytes it denotes."""
+    body = lit[lit.find('"') + 1:lit.rfind('"')] if '"' in lit else lit
+    simple = {"n": 10, "t": 9, "r": 13, "a": 7, "b": 8, "f": 12, "v": 11, "e": 27, "\\": 92, '"': 34, "'": 39, "?": 63}
+    out = bytearray()
+    for m in re.finditer(r"\\x([0-9A-Fa-f]+)|\\([0-7]{1,3})|\\(.)|([^\\]+)", body, re.S):
+        hx, octal, esc, plain = m.groups()
+        if hx: out.append(int(hx, 16) & 255)
+        elif octal: out.append(int(octal, 8) & 255)
+        elif esc: out.extend([simple[esc]] if esc in simple else esc.encode())
+        else: out.extend(plain.encode())
+    return bytes(out)
+
+
+def luau_bytes(data: bytes) -> str:
+    return '"' + "".join(chr(c) if 32 <= c < 127 and c not in (34, 92) else "\\%03d" % c for c in data) + '"'
+
+
 def children(node: dict[str, Any]) -> list[dict[str, Any]]:
     return [x for x in node.get("inner", []) if isinstance(x, dict)]
 
@@ -620,6 +638,7 @@ class CToLuau:
         self.locals: set[str] = set()
         self.local_types: dict[str, str] = {}
         self.static_names: set[str] = set()
+        self.pack_statics = False
         self.current_function = ""
         self.loop_depth = 0
         self.switch_depth = 0
@@ -635,6 +654,8 @@ class CToLuau:
         self._index_macro_offsetof_nodes()
 
     def emit(self, s: str = "") -> None:
+        if s.startswith("("):
+            s = "do end; " + s
         self.lines.append("    " * self.indent + s if s else "")
 
     def block(self):
@@ -665,7 +686,9 @@ class CToLuau:
 
     def ident(self, name: str) -> str:
         if name in self.static_names:
-            return clean_name(name)
+            if name in self.locals:
+                return clean_name(name) + (".value" if name in self.boxed_locals else "")
+            return self.static_target(name)
         if name not in self.defined_functions and name.startswith(EXTERNAL_PLATFORM_PREFIXES):
             return f"platform.compat[{luau_string(name)}]"
         if self.is_global(name):
@@ -673,6 +696,10 @@ class CToLuau:
         if name in self.boxed_locals:
             return clean_name(name) + ".value"
         return clean_name(name)
+
+    def static_target(self, name: str) -> str:
+        # Luau allows only 200 locals per chunk; large translation units keep statics in a table.
+        return "__s." + clean_name(name) if self.pack_statics else clean_name(name)
 
     def is_byte_subscript(self, node: dict[str, Any]) -> bool:
         kids = children(node)
@@ -741,7 +768,7 @@ class CToLuau:
             ref = node.get("referencedDecl", {})
             return self.ident(ref.get("name", node.get("name", "_unknown")))
         if k in {"MemberExpr"}:
-            base = self.expr(kids[0]) if kids else "nil"
+            base = self.member_base(node, kids[0]) if kids else "nil"
             bt = c_type(kids[0]).replace("const ", "").strip() if kids else ""
             if node.get("isArrow") and bt.endswith("*") and not type_is_byte_pointer(bt) and not self.is_record_pointer(bt) and not re.search(r"struct\s+\w+\s*\*", bt):
                 base_node = strip_implicit(kids[0])
@@ -764,6 +791,25 @@ class CToLuau:
                 return val
             return f"platform.system.deref({val})" if ptype.endswith("*") else val
         return self.expr(node)
+
+    def member_base(self, node: dict[str, Any], base: dict[str, Any]) -> str:
+        target = base
+        while target.get("kind") in {"ImplicitCastExpr", "ParenExpr", "CStyleCastExpr"} and children(target):
+            target = children(target)[0]
+        if node.get("isArrow") and target.get("kind") == "UnaryOperator" and target.get("opcode") == "&" and children(target):
+            return self.expr(children(target)[0])
+        text = self.expr(base)
+        return "(" + text + ")" if text.startswith("{") else text
+
+    def store(self, lv: str, rhs: str) -> str:
+        """A Luau statement writing rhs to a lowered lvalue (which may be a runtime read call)."""
+        m = re.match(r"^platform\.system\.deref\((.*)\)$", lv, re.S)
+        if m:
+            return f"platform.system.assignDeref({m.group(1)}, {rhs})"
+        m = re.match(r"^platform\.system\.ptr_readu8\((.*)\)$", lv, re.S)
+        if m:
+            return f"platform.system.ptr_writeu8({m.group(1)}, {rhs})"
+        return f"{lv} = {rhs}"
 
     @staticmethod
     def _is_attribute_node(node: dict[str, Any]) -> bool:
@@ -1204,7 +1250,7 @@ class CToLuau:
         if k == "GNUNullExpr" or (k == "CXXNullPtrLiteralExpr"):
             return "nil"
         if k == "StringLiteral":
-            return luau_string(node.get("value", ""))
+            return luau_bytes(c_literal_bytes(node.get("value", "")))
         if k == "PredefinedExpr":
             name = node.get("name", "")
             if name in {"__func__", "__FUNCTION__", "__PRETTY_FUNCTION__"}:
@@ -1263,7 +1309,7 @@ class CToLuau:
                 return "bit32.bnot(" + val + ")"
             if op in {"++", "--"}:
                 lv = self.lvalue(kids[0]); sign = "+" if op == "++" else "-"
-                return f"(function() {lv} = {lv} {sign} 1; return {lv} end)()"
+                return f"(function() {self.store(lv, f'{lv} {sign} 1')}; return {lv} end)()"
             if op == "-":
                 return "(-" + val + ")"
             if op == "+":
@@ -1273,7 +1319,8 @@ class CToLuau:
             left, right = kids[0], kids[1]
             l, r = self.expr(left), self.expr(right)
             if op == ",":
-                return "(function() " + l + "; return " + r + " end)()"
+                effect = self._expression_statement(left)
+                return "(function() " + (effect + "; " if effect else "") + "return " + r + " end)()"
             if op in {"=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="}:
                 lv = self.lvalue(left)
                 allocated_record = self.record_allocation(right, c_type(left)) if op == "=" else None
@@ -1298,14 +1345,14 @@ class CToLuau:
                     return f"platform.system.assignDeref({ptr}, {rhs})"
                 if op == "=":
                     r = allocated_record or r
-                    return f"(function() {lv} = {r}; return {r} end)()"
+                    return f"(function() {self.store(lv, r)}; return {lv} end)()"
                 if op in {"&=", "|=", "^=", "<<=", ">>="}:
                     mapfn = {"&=": "band", "|=": "bor", "^=": "bxor", "<<=": "lshift", ">>=": "arshift"}[op]
                     if op == ">>=" and ("unsigned" in c_type(left) or c_type(left).startswith(("UINT", "uint"))): mapfn = "rshift"
                     rhs = f"bit32.{mapfn}({lv}, {r})"
                 else:
                     rhs = f"({lv} {op[:-1]} {r})"
-                return f"(function() {lv} = {rhs}; return {lv} end)()"
+                return f"(function() {self.store(lv, rhs)}; return {lv} end)()"
             left_type = c_type(left)
             right_type = c_type(right)
             if type_is_pointer(left_type) and is_null_pointer_value(right):
@@ -1364,11 +1411,18 @@ class CToLuau:
                 return self.error(node, "selected generic association has no expression")
             return self.expr(selected_children[-1])
         if k == "MemberExpr" and kids:
-            base = self.expr(kids[0])
+            base = self.member_base(node, kids[0])
             name = clean_field(node.get("name", "field"))
             return base + ("." + name if not name.startswith("[") else name)
         if k == "ArraySubscriptExpr" and len(kids) >= 2:
             base, index = kids[0], kids[1]
+            literal = strip_implicit(base)
+            if literal.get("kind") == "StringLiteral":
+                data = c_literal_bytes(literal.get("value", "")) + b"\0"
+                idx = self.expr(index)
+                if idx.isdigit() and int(idx) < len(data):
+                    return str(data[int(idx)])
+                return f"(string.byte({luau_bytes(data)}, {idx} + 1) or 0)"
             if self.is_byte_subscript(node):
                 return f"platform.system.ptr_readu8({self.expr(base)}, {self.expr(index)})"
             return f"{self.expr(base)}[({self.expr(index)} + 1)]"
@@ -1449,7 +1503,7 @@ class CToLuau:
         if k == "CompoundLiteralExpr" and kids:
             return self.expr(kids[0])
         if k == "VAArgExpr":
-            return "(function() __c2luau_va_index += 1; return select(__c2luau_va_index, ...) end)()"
+            return "(function() __c2luau_va_index += 1; return __c2luau_va[__c2luau_va_index] end)()"
         if k == "GNUNullExpr":
             return "nil"
         if k == "ImplicitValueInitExpr":
@@ -1559,9 +1613,9 @@ class CToLuau:
         elif k == "ReturnStmt":
             if kids and self.current_return_type:
                 value = self.record_allocation(kids[0], self.current_return_type) or self.expr(kids[0])
-                self.emit("return " + value)
+                self.emit("do return " + value + " end")
             else:
-                self.emit("return" + (" " + self.expr(kids[0]) if kids else ""))
+                self.emit("do return" + (" " + self.expr(kids[0]) if kids else "") + " end")
         elif k == "IfStmt":
             # Clang AST layout is [init?][condition][then][else?]. Use hasElse and hasInit flags.
             offset = 1 if node.get("hasInit") else 0
@@ -1649,13 +1703,13 @@ class CToLuau:
             if self.control_stack and self.control_stack[-1] == "switch":
                 self.emit("__switch_done = true")
             elif self.control_stack and self.control_stack[-1] == "loop":
-                self.emit("break")
+                self.emit("do break end")
             else:
                 self.error(node, "break outside supported loop/switch")
         elif k == "ContinueStmt":
             if self.loop_contexts and self.loop_contexts[-1][0] == "for" and self.loop_contexts[-1][1]:
                 self.emit(self.loop_contexts[-1][1])
-            self.emit("continue")
+            self.emit("do continue end")
         elif k == "NullStmt":
             pass
         elif k == "LabelStmt":
@@ -1715,7 +1769,7 @@ class CToLuau:
                     rhs = f"bit32.{fn}({lv}, {rhs})"
                 else:
                     rhs = f"{lv} {op[:-1]} {rhs}"
-            self.emit(f"{lv} = {rhs}")
+            self.emit(self.store(lv, rhs))
         elif k in {"AttributedStmt", "CapturedStmt"} and kids:
             self.stmt(kids[-1])
         elif k == "IndirectFieldDecl" or self._is_attribute_node(node):
@@ -1838,7 +1892,7 @@ class CToLuau:
             return
         if storage == "static":
             self.static_names.add(name)
-            target = clean_name(name)
+            target = self.static_target(name)
         else:
             target = "shared.__impl_" + clean_name(name)
         args: list[str] = []
@@ -1858,6 +1912,7 @@ class CToLuau:
             if self.goto_enabled:
                 self.emit("local __goto_label = nil")
             if variadic:
+                self.emit("local __c2luau_va = table.pack(...)")
                 self.emit("local __c2luau_va_index = 0")
             for p in params:
                 pname = p.get("name") or ""
@@ -1875,7 +1930,7 @@ class CToLuau:
         if is_extern_only: return
         if storage == "static":
             self.static_names.add(name)
-            target = clean_name(name)
+            target = self.static_target(name)
         else:
             target = "shared." + clean_field(name)
         init_nodes = [x for x in children(node) if not self._is_attribute_node(x)]
@@ -1945,15 +2000,20 @@ class CToLuau:
         static_funcs = [n.get("name") for n in funcs if n.get("storageClass") == "static" and n.get("name")]
         for name in static_funcs:
             self.static_names.add(name)
-        for name in static_funcs:
-            self.emit(f"local {clean_name(name)}")
+        all_statics = {n.get("name") for n in decls if n.get("storageClass") == "static" and n.get("name")}
+        self.pack_statics = len(all_statics) > 150
+        if self.pack_statics:
+            self.emit("local __s = {}")
+        else:
+            for name in static_funcs:
+                self.emit(f"local {clean_name(name)}")
         if static_funcs: self.emit()
         # Emit all globals before function definitions so C globals are available at load.
         globals_ = [n for n in decls if n.get("kind") == "VarDecl"]
         static_globals = [n.get("name") for n in globals_ if n.get("storageClass") == "static" and n.get("name")]
         for name in static_globals:
             self.static_names.add(name)
-        for name in static_globals:
+        for name in static_globals if not self.pack_statics else []:
             self.emit(f"local {clean_name(name)}")
         if static_globals:
             self.emit()
@@ -1967,6 +2027,8 @@ class CToLuau:
             self.emit("-- Translation diagnostics:")
             for e in self.errors:
                 self.emit("-- " + e.replace("\n", " "))
+        self.emit()
+        self.emit("return true")
         return "\n".join(self.lines).rstrip() + "\n", self.errors
 
 
