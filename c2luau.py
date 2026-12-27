@@ -732,7 +732,7 @@ class OutParams:
 
 
 LIBC = {"strlen", "strcmp", "strncmp", "strcasecmp", "strncasecmp", "stricmp", "strnicmp", "strcpy", "strncpy", "strcat",
-        "strncat", "strlcpy", "strlcat", "strchr", "strrchr", "strstr", "strdup", "strtok", "sprintf", "snprintf", "sscanf",
+        "strncat", "strlcpy", "strlcat", "strchr", "strrchr", "strstr", "strdup", "strtok", "sprintf", "snprintf", "vsprintf", "sscanf",
         "atoi", "toupper", "tolower", "isspace", "isdigit", "isalpha", "isalnum", "isupper", "islower", "isprint", "ispunct"}
 
 
@@ -1723,7 +1723,7 @@ class CToLuau:
                 return "math.cos(" + (args[0] if args else "0") + ")"
             if name in LIBC:
                 return f"platform.libc.{name}({', '.join(args)})"
-            if name in {"memset", "memcpy", "memcmp"}:
+            if name in {"memset", "memcpy", "memcmp", "memmove"}:
                 return f"platform.system.{name}({', '.join(args)})"
             if name not in self.defined_functions and name.startswith(EXTERNAL_PLATFORM_PREFIXES):
                 return f"platform.compat[{luau_string(name)}]({', '.join(args)})"
@@ -2634,6 +2634,15 @@ function libc.snprintf(d, n, fmt, ...)
     if n > 0 then write(d, t, n) end
     return #t
 end
+function libc.vsprintf(d, fmt, ap)
+    local values = ap.values
+    local first = (ap.index or 0) + 1
+    local last = values.n or #values
+    local t = format(fmt, table.unpack(values, first, last))
+    ap.index = last
+    write(d, t)
+    return #t
+end
 
 local function assign(ref: any, value: number)
     if ref.__c2luau_ref then ref.set(value) else ref.value = value end
@@ -3069,6 +3078,19 @@ function System.memcmp(a: any, b: any, length: number): number
         if av ~= bv then return av - bv end
     end
     return 0
+end
+function System.memmove(dst: any, src: any, length: number)
+    local db, doff = ptrParts(dst); local sb, soff = ptrParts(src)
+    if db == sb and doff > soff and doff < soff + length then
+        for i = length - 1, 0, -1 do
+            buffer.writeu8(db, doff + i, buffer.readu8(sb, soff + i))
+        end
+    else
+        for i = 0, length - 1 do
+            buffer.writeu8(db, doff + i, buffer.readu8(sb, soff + i))
+        end
+    end
+    return dst
 end
 function System.fixedDiv(a: number, b: number): number
     if b == 0 then return if a < 0 then -2147483648 else 2147483647 end
