@@ -1657,7 +1657,16 @@ class CToLuau:
                 if name == "calloc" and len(args) >= 2:
                     return f"buffer.create(({args[0]}) * ({args[1]}))"
                 return f"buffer.create({args[0] if args else '0'})"
-            if name in {"free", "Z_Free", "va_start", "va_end", "va_copy"}:
+            if name in {
+                "free", "Z_Free",
+                "va_start", "va_end", "va_copy",
+                # Clang exposes the stdarg macros as compiler builtins in the AST.
+                # They are not runtime calls: variadic functions are backed by
+                # table.pack(...), and VAArgExpr reads from that packed list.
+                "__builtin_va_start", "__builtin_c23_va_start",
+                "__builtin_va_end", "__builtin_c23_va_end",
+                "__builtin_va_copy", "__builtin_c23_va_copy",
+            }:
                 return "nil"
             if name in {"abs", "labs"}:
                 return "math.abs(" + (args[0] if args else "0") + ")"
