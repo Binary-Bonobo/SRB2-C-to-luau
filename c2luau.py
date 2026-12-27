@@ -750,7 +750,7 @@ class OutParams:
 
 
 LIBC = {"strlen", "strcmp", "strncmp", "strcasecmp", "strncasecmp", "stricmp", "strnicmp", "strcpy", "strncpy", "strcat",
-        "strncat", "strlcpy", "strlcat", "strchr", "strrchr", "strstr", "strdup", "strtok", "sprintf", "snprintf", "vsprintf", "sscanf", "fputs", "fflush",
+        "strncat", "strlcpy", "strlcat", "strchr", "strrchr", "strstr", "strdup", "strtok", "sprintf", "snprintf", "vsprintf", "sscanf", "fputs", "fflush", "setvbuf",
         "atoi", "toupper", "tolower", "isspace", "isdigit", "isalpha", "isalnum", "isupper", "islower", "isprint", "ispunct"}
 
 
@@ -2718,6 +2718,11 @@ function libc.fputs(s, stream)
     return 0
 end
 function libc.fflush(stream)
+    return 0
+end
+-- Roblox does not expose C FILE* streams or their buffering modes. Treat
+-- setvbuf as a successful no-op; output functions already write immediately.
+function libc.setvbuf(stream, bufferArg, mode, size): number
     return 0
 end
 
