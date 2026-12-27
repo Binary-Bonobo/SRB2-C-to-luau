@@ -15,7 +15,9 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import textwrap
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -182,6 +184,8 @@ class Record:
     source_file: str | None = None
     source_line: int | None = None
     layout_tag: str | None = None
+    field_offsets: dict[str, int] = dataclasses.field(default_factory=dict)
+    size_bytes: int | None = None
 
 
 @dataclasses.dataclass
@@ -203,8 +207,15 @@ class ClangFrontend:
         self.includes = includes
         self.record_sizes_by_tag: dict[str, int] = {}
         self.record_sizes_by_loc: dict[tuple[str, int], int] = {}
+        self.record_field_offsets_by_tag: dict[str, dict[str, int]] = {}
+        self.record_field_offsets_by_loc: dict[tuple[str, int], dict[str, int]] = {}
         self.compile_commands_path = self._find_compile_commands(compile_commands)
         self.compile_args_by_source = self._load_compile_commands(self.compile_commands_path)
+        # Keep a private include tree alive for parser-only compatibility headers.
+        # TemporaryDirectory cleans it up when this frontend is released.
+        self._compat_temp = tempfile.TemporaryDirectory(prefix="c2luau-clang-")
+        self._compat_root = Path(self._compat_temp.name)
+        self.curl_header_mode: str | None = None
 
     def _find_compile_commands(self, requested: Path | None) -> Path | None:
         """Find a CMake compilation database so Clang sees the project's real defines/includes."""
@@ -313,20 +324,154 @@ class ClangFrontend:
     def _source_compile_args(self, source: Path) -> list[str]:
         return self.compile_args_by_source.get(source.resolve(), [])
 
-    def _curl_fallback_args(self, source: Path) -> list[str]:
-        """Use pkg-config's libcurl headers for d_netfil when available."""
-        if source.name != "d_netfil.c":
-            return []
+    def _curl_compat_header(self, source: Path) -> Path:
+        """Create a parser-only libcurl declaration shim when development headers are absent.
+
+        This deliberately models only the types/constants needed to parse d_netfil.c.
+        It is not a libcurl implementation and must never be treated as runtime support.
+        """
+        header = self._compat_root / "curl" / "curl.h"
+        header.parent.mkdir(parents=True, exist_ok=True)
         try:
-            probe = subprocess.run(["pkg-config", "--exists", "libcurl"], capture_output=True, text=True)
-            if probe.returncode != 0:
-                return []
-            flags = subprocess.run(["pkg-config", "--cflags", "libcurl"], capture_output=True, text=True)
-            if flags.returncode != 0:
-                return []
-            return shlex.split(flags.stdout) + ["-include", "curl/curl.h"]
+            source_text = source.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            source_text = ""
+
+        # Preserve every CURLOPT_*/CURLM_* token used by this source as a distinct
+        # integer constant. Their ABI values are intentionally not claimed here;
+        # this shim exists solely to let Clang recover the C AST without libcurl-dev.
+        curl_type_tokens = {"CURLM", "CURLU", "CURLSH", "CURLWS"}
+        constants = sorted(
+            name for name in set(re.findall(r"\b(CURL[A-Z0-9_]+)\b", source_text))
+            if name not in curl_type_tokens
+        )
+        reserved_values = {
+            "CURL_ERROR_SIZE": "256",
+            "CURL_GLOBAL_ALL": "3L",
+            "CURL_GLOBAL_DEFAULT": "3L",
+            "CURLE_OK": "0",
+            "CURLM_OK": "0",
+            "CURLMSG_NONE": "0",
+            "CURLMSG_DONE": "1",
+        }
+        next_value = 10000
+        constant_lines: list[str] = []
+        for name in constants:
+            if name in reserved_values:
+                value = reserved_values[name]
+            else:
+                value = str(next_value)
+                next_value += 1
+            constant_lines.append(f"#ifndef {name}\n#define {name} ({value})\n#endif")
+
+        functions = sorted(set(re.findall(r"\b(curl_[A-Za-z0-9_]+)\s*\(", source_text)))
+        known_functions = {
+            "curl_easy_init", "curl_easy_cleanup", "curl_easy_setopt", "curl_easy_getinfo",
+            "curl_easy_strerror", "curl_multi_init", "curl_multi_cleanup", "curl_multi_setopt",
+            "curl_multi_add_handle", "curl_multi_remove_handle", "curl_multi_perform",
+            "curl_multi_info_read", "curl_multi_strerror", "curl_global_init",
+            "curl_global_cleanup", "curl_slist_append", "curl_slist_free_all",
+        }
+        declarations = [
+            "CURL *curl_easy_init(void);",
+            "void curl_easy_cleanup(CURL *);",
+            "CURLcode curl_easy_setopt(CURL *, CURLoption, ...);",
+            "CURLcode curl_easy_getinfo(CURL *, CURLINFO, ...);",
+            "const char *curl_easy_strerror(CURLcode);",
+            "CURLM *curl_multi_init(void);",
+            "CURLMcode curl_multi_cleanup(CURLM *);",
+            "CURLMcode curl_multi_setopt(CURLM *, CURLMoption, ...);",
+            "CURLMcode curl_multi_add_handle(CURLM *, CURL *);",
+            "CURLMcode curl_multi_remove_handle(CURLM *, CURL *);",
+            "CURLMcode curl_multi_perform(CURLM *, int *);",
+            "CURLMsg *curl_multi_info_read(CURLM *, int *);",
+            "const char *curl_multi_strerror(CURLMcode);",
+            "CURLcode curl_global_init(long);",
+            "void curl_global_cleanup(void);",
+            "struct curl_slist *curl_slist_append(struct curl_slist *, const char *);",
+            "void curl_slist_free_all(struct curl_slist *);",
+        ]
+        # Old-style unspecified-argument prototypes are sufficient for unrecognized
+        # libcurl entry points in this parser-only shim; all known pointer-returning
+        # APIs above receive accurate return types to avoid invalid AST shapes.
+        declarations.extend(f"extern int {name}();" for name in functions if name not in known_functions)
+        content = "\n".join([
+            "/* c2luau parser-only libcurl declarations; not a runtime implementation. */",
+            "#ifndef C2LUAU_CURL_PARSE_COMPAT_H",
+            "#define C2LUAU_CURL_PARSE_COMPAT_H",
+            "#include <stddef.h>",
+            "#include <stdint.h>",
+            "typedef struct CurlHandle CURL;",
+            "typedef struct CurlMultiHandle CURLM;",
+            "typedef struct curl_slist curl_slist;",
+            "typedef long long curl_off_t;",
+            "typedef int CURLcode;",
+            "typedef int CURLMcode;",
+            "typedef int CURLoption;",
+            "typedef int CURLMoption;",
+            "typedef int CURLINFO;",
+            "typedef int CURLMSG;",
+            "typedef struct CURLMsg { int msg; CURL *easy_handle; union { void *whatever; CURLcode result; } data; } CURLMsg;",
+            "typedef int curl_socket_t;",
+            "typedef size_t (*curl_write_callback)(char *, size_t, size_t, void *);",
+            "typedef size_t (*curl_read_callback)(char *, size_t, size_t, void *);",
+            *constant_lines,
+            *declarations,
+            "#endif",
+            "",
+        ])
+        # Write only when content changes so repeated metadata/AST passes are stable.
+        if not header.exists() or header.read_text(encoding="utf-8") != content:
+            header.write_text(content, encoding="utf-8")
+        return header
+
+    @staticmethod
+    def _curl_flags_from_tool(tool: str, *args: str) -> list[str]:
+        try:
+            proc = subprocess.run([tool, *args], capture_output=True, text=True)
         except FileNotFoundError:
             return []
+        return shlex.split(proc.stdout) if proc.returncode == 0 else []
+
+    def _curl_fallback_args(self, source: Path) -> list[str]:
+        """Use real libcurl headers when installed, otherwise a parser-only shim."""
+        if source.name != "d_netfil.c":
+            return []
+
+        flags = self._curl_flags_from_tool("pkg-config", "--cflags", "libcurl")
+        if not flags:
+            flags = self._curl_flags_from_tool("curl-config", "--cflags")
+
+        include_dirs: list[Path] = []
+        i = 0
+        while i < len(flags):
+            flag = flags[i]
+            if flag in {"-I", "-isystem", "-iquote"} and i + 1 < len(flags):
+                include_dirs.append(Path(flags[i + 1]))
+                i += 2
+                continue
+            if flag.startswith("-I") and len(flag) > 2:
+                include_dirs.append(Path(flag[2:]))
+            i += 1
+
+        # Common multiarch and local-prefix paths cover minimal CI images that
+        # have the header installed but do not ship pkg-config/curl-config.
+        include_dirs.extend([
+            Path("/usr/local/include"), Path("/usr/include"),
+            Path("/usr/include/x86_64-linux-gnu"), Path("/usr/include/aarch64-linux-gnu"),
+            Path("/opt/homebrew/include"), Path("/opt/local/include"),
+        ])
+        header_found = any((directory / "curl" / "curl.h").is_file() for directory in include_dirs)
+        if header_found:
+            self.curl_header_mode = "system"
+            return flags + ["-include", "curl/curl.h"]
+
+        # No development package is installed. Supply enough declarations for the
+        # AST frontend to understand the optional networking code, but make the
+        # limitation explicit in translation-report.json.
+        shim = self._curl_compat_header(source)
+        self.curl_header_mode = "parser-shim"
+        return ["-I", str(self._compat_root), "-include", str(shim)]
 
     def _collect_record_layouts(self, text: str) -> None:
         for chunk in text.split("*** Dumping AST Record Layout")[1:]:
@@ -336,6 +481,20 @@ class ClangFrontend:
                 continue
             size = int(size_match.group(1))
             name = title.group(1).strip()
+            fields: dict[str, int] = {}
+            for line in chunk.splitlines():
+                # Top-level fields are indented exactly three spaces after `|`;
+                # deeper indentation is nested-record detail and is not a field
+                # of the record named in this layout block.
+                match = re.match(r"^\s*(\d+)\s*\|   (.+?)\s*$", line)
+                if not match:
+                    continue
+                field_text = match.group(2)
+                if field_text.startswith(("struct ", "union ")) and field_text.endswith(")"):
+                    continue
+                field_match = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*\d+)?$", field_text)
+                if field_match:
+                    fields[field_match.group(1)] = int(match.group(1))
             if name.startswith("(unnamed at "):
                 loc = re.search(r"\(unnamed at (.*):(\d+):\d+\)", name)
                 if loc:
@@ -344,9 +503,13 @@ class ClangFrontend:
                         layout_name = layout_path.relative_to(self.root).as_posix()
                     except ValueError:
                         layout_name = layout_path.as_posix()
-                    self.record_sizes_by_loc[(layout_name, int(loc.group(2)))] = size
+                    key = (layout_name, int(loc.group(2)))
+                    self.record_sizes_by_loc[key] = size
+                    self.record_field_offsets_by_loc[key] = fields
             elif name and not name.startswith("("):
-                self.record_sizes_by_tag[name.split()[0]] = size
+                tag = name.split()[0]
+                self.record_sizes_by_tag[tag] = size
+                self.record_field_offsets_by_tag[tag] = fields
 
     def parse(self, path: Path) -> dict[str, Any]:
         cmd = [self.clang, "-std=gnu2x", "-fsyntax-only", "-Wno-everything", "-Wno-error",
@@ -378,6 +541,30 @@ class ClangFrontend:
             proc = subprocess.run(cmd, cwd=self.root, capture_output=True, text=True)
         except FileNotFoundError as e:
             raise TranslationError(f"Clang executable not found: {self.clang}") from e
+        if proc.returncode != 0 and path.name == "d_netfil.c":
+            curl_failure = re.search(r"unknown type name ['\"](?:CURL|CURLM|CURLcode|CURLMcode|curl_off_t)|undeclared identifier ['\"](?:curl_|CURL)", proc.stderr)
+            if curl_failure:
+                # The build may expose pkg-config metadata without the matching
+                # development headers (or provide stale include flags). Retry with
+                # our local declarations while retaining feature macros and paths.
+                shim = self._curl_compat_header(path)
+                self.curl_header_mode = "parser-shim-retry"
+                retry_cmd = [arg for arg in cmd]
+                filtered: list[str] = []
+                skip_next = False
+                for i, arg in enumerate(retry_cmd):
+                    if skip_next:
+                        skip_next = False
+                        continue
+                    if arg == "-include" and i + 1 < len(retry_cmd) and retry_cmd[i + 1] == "curl/curl.h":
+                        skip_next = True
+                        continue
+                    filtered.append(arg)
+                retry_cmd = filtered
+                retry_cmd[1:1] = ["-I", str(self._compat_root), "-include", str(shim)]
+                proc = subprocess.run(retry_cmd, cwd=self.root, capture_output=True, text=True)
+                if proc.returncode == 0:
+                    self.curl_header_mode = "parser-shim-retry"
         if proc.returncode != 0:
             lines = proc.stderr.splitlines()
             errors = [line for line in lines if ": error:" in line or " fatal error:" in line]
@@ -420,6 +607,10 @@ class CToLuau:
         self.records = records
         self.record_names = set(records)
         self.strict = strict
+        try:
+            self.source_text = source.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            self.source_text = ""
         self.lines: list[str] = []
         self.indent = 0
         self.errors: list[str] = []
@@ -566,6 +757,284 @@ class CToLuau:
             return f"platform.system.deref({val})" if ptype.endswith("*") else val
         return self.expr(node)
 
+    @staticmethod
+    def _is_attribute_node(node: dict[str, Any]) -> bool:
+        kind = node.get("kind", "")
+        return kind.endswith("Attr") or kind in {"FullComment", "AnnotateAttr"}
+
+    def _stmt_expr(self, node: dict[str, Any]) -> str:
+        """Lower GNU ({ ...; value; }) to a Luau IIFE with a returned final value.
+
+        Names declared inside the expression are scoped to the generated closure.
+        C control transfers which escape the statement-expression body are rejected
+        rather than silently changing their target to the generated Luau closure.
+        """
+        kids = children(node)
+        body = next((child for child in kids if child.get("kind") == "CompoundStmt"), None)
+        if body is None:
+            return self.error(node, "GNU statement expression has no compound body")
+
+        def has_escaping_control(n: dict[str, Any]) -> str | None:
+            kind = n.get("kind")
+            if kind in {"ReturnStmt", "GotoStmt", "IndirectGotoStmt", "LabelStmt", "BreakStmt", "ContinueStmt"}:
+                return kind
+            for child in children(n):
+                found = has_escaping_control(child)
+                if found:
+                    return found
+            return None
+
+        escaping = has_escaping_control(body)
+        if escaping:
+            return self.error(node, f"GNU statement expression contains escaping control flow ({escaping})")
+
+        statements = children(body)
+        last = statements[-1] if statements else None
+        value_kinds = {
+            "BinaryOperator", "CompoundAssignOperator", "CallExpr", "UnaryOperator",
+            "ConditionalOperator", "GenericSelectionExpr", "CStyleCastExpr",
+            "CXXStaticCastExpr", "CXXReinterpretCastExpr", "CXXConstCastExpr",
+            "ArraySubscriptExpr", "MemberExpr", "DeclRefExpr", "IntegerLiteral",
+            "FloatingLiteral", "CharacterLiteral", "StringLiteral", "VAArgExpr",
+            "CXXBoolLiteralExpr", "GNUNullExpr", "StmtExpr", "OffsetOfExpr",
+            "PredefinedExpr", "InitListExpr", "CompoundLiteralExpr",
+        }
+        if last and strip_implicit(last).get("kind") not in value_kinds:
+            last = None
+
+        saved_lines = self.lines
+        saved_indent = self.indent
+        saved_locals = self.locals
+        saved_local_types = self.local_types
+        saved_boxed_locals = self.boxed_locals
+        saved_goto_enabled = self.goto_enabled
+        self.lines = []
+        self.indent = 0
+        self.locals = set(saved_locals)
+        self.local_types = dict(saved_local_types)
+        self.boxed_locals = set(saved_boxed_locals)
+        self.goto_enabled = False
+        try:
+            preceding = statements[:-1] if last is not None else statements
+            for statement in preceding:
+                self.stmt(statement)
+            result_type = c_type(node).strip()
+            if last is not None and result_type != "void":
+                self.emit("return " + self.expr(last))
+            elif last is not None:
+                self.stmt(last)
+            body_lines = self.lines
+        finally:
+            self.lines = saved_lines
+            self.indent = saved_indent
+            self.locals = saved_locals
+            self.local_types = saved_local_types
+            self.boxed_locals = saved_boxed_locals
+            self.goto_enabled = saved_goto_enabled
+
+        rendered = "\n".join("    " + line if line else "" for line in body_lines)
+        if rendered:
+            return "(function()\n" + rendered + "\nend)()"
+        return "(function() end)()"
+
+    def _source_location(self, node: dict[str, Any]) -> tuple[str, int] | None:
+        loc = node.get("range", {}).get("begin", {})
+        if not isinstance(loc, dict):
+            loc = node.get("loc", {})
+        if not isinstance(loc, dict):
+            return None
+        for key in ("expansionLoc", "spellingLoc"):
+            nested = loc.get(key)
+            if isinstance(nested, dict) and isinstance(nested.get("offset"), int):
+                filename = nested.get("file") or loc.get("file")
+                return (filename, nested["offset"]) if isinstance(filename, str) else ("", nested["offset"])
+        value = loc.get("offset")
+        if isinstance(value, int):
+            filename = loc.get("file")
+            return (filename, value) if isinstance(filename, str) else ("", value)
+        return None
+
+    def _source_offset(self, node: dict[str, Any]) -> int | None:
+        location = self._source_location(node)
+        return location[1] if location else None
+
+    def _source_text_for_node(self, node: dict[str, Any]) -> tuple[str, int] | None:
+        location = self._source_location(node)
+        if location is None:
+            return None
+        filename, offset = location
+        if filename:
+            candidate = Path(filename)
+            if not candidate.is_absolute():
+                candidate = (self.root / candidate).resolve()
+            try:
+                return candidate.read_text(encoding="utf-8", errors="replace"), offset
+            except OSError:
+                pass
+        return self.source_text, offset
+
+    @staticmethod
+    def _split_top_level_comma(text: str) -> tuple[str, str] | None:
+        depth = 0
+        quote: str | None = None
+        escaped = False
+        for index, char in enumerate(text):
+            if quote:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == quote:
+                    quote = None
+                continue
+            if char in {"\"", "'"}:
+                quote = char
+            elif char in "([{":
+                depth += 1
+            elif char in ")]}":
+                depth -= 1
+            elif char == "," and depth == 0:
+                return text[:index].strip(), text[index + 1:].strip()
+        return None
+
+    def _offsetof_source_parts(self, node: dict[str, Any]) -> tuple[str, str] | None:
+        source_data = self._source_text_for_node(node)
+        if source_data is None:
+            return None
+        source_text, offset = source_data
+        if not source_text:
+            return None
+        tail = source_text[offset:]
+        open_paren = tail.find("(")
+        if open_paren < 0 or open_paren > 64:
+            return None
+        depth = 0
+        quote: str | None = None
+        escaped = False
+        close = None
+        for i in range(open_paren, len(tail)):
+            char = tail[i]
+            if quote:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == quote:
+                    quote = None
+                continue
+            if char in {"\"", "'"}:
+                quote = char
+            elif char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+                if depth == 0:
+                    close = i
+                    break
+        if close is None:
+            return None
+        split = self._split_top_level_comma(tail[open_paren + 1:close])
+        return split
+
+    def _c_type_size(self, typ: str) -> int | None:
+        raw = re.sub(r"\b(const|volatile|restrict)\b", "", typ).strip()
+        raw = re.sub(r"\s+", " ", raw)
+        primitives = {
+            "char": 1, "signed char": 1, "unsigned char": 1,
+            "_Bool": 1, "bool": 1,
+            "short": 2, "short int": 2, "unsigned short": 2, "unsigned short int": 2,
+            "int": 4, "unsigned": 4, "unsigned int": 4,
+            "float": 4, "long": 8, "long int": 8, "unsigned long": 8,
+            "unsigned long int": 8, "long long": 8, "long long int": 8,
+            "unsigned long long": 8, "double": 8, "long double": 16,
+            "size_t": 8, "ssize_t": 8, "intptr_t": 8, "uintptr_t": 8,
+            "void *": 8, "char *": 8,
+        }
+        if raw in primitives:
+            return primitives[raw]
+        if raw.endswith("*"):
+            return 8
+        array = re.match(r"^(.*?)\s*((?:\[\s*\d+\s*\])+)$", raw)
+        if array:
+            base = array.group(1).strip()
+            dims = [int(x) for x in re.findall(r"\[(\s*\d+\s*)\]", array.group(2))]
+            element_size = self._c_type_size(base)
+            if element_size is None:
+                return None
+            total = element_size
+            for dim in dims:
+                total *= dim
+            return total
+        base = re.sub(r"^(struct|union)\s+", "", raw)
+        rec = self.records.get(base)
+        if rec and rec.size_bytes is not None:
+            return rec.size_bytes
+        return None
+
+    def _offsetof(self, node: dict[str, Any]) -> str:
+        parts = self._offsetof_source_parts(node)
+        if not parts:
+            return self.error(node, "cannot recover offsetof type/member designator from source")
+        type_name, designator = parts
+        type_name = re.sub(r"\b(const|volatile|restrict)\b", "", type_name).strip()
+        type_name = re.sub(r"^(struct|union)\s+", "", type_name)
+        record = self.records.get(type_name)
+        if record is None:
+            return self.error(node, f"offsetof references unknown record type {type_name}")
+
+        # Parse a standard member designator such as `outer.inner[2].field`.
+        tokens: list[tuple[str, str]] = []
+        pos = 0
+        pattern = re.compile(r"\s*\.?([A-Za-z_][A-Za-z0-9_]*)|\s*\[\s*([^\]]+)\s*\]")
+        while pos < len(designator):
+            match = pattern.match(designator, pos)
+            if not match:
+                if designator[pos:].strip() == "":
+                    break
+                return self.error(node, f"unsupported offsetof member designator {designator}")
+            if match.group(1):
+                tokens.append(("field", match.group(1)))
+            else:
+                tokens.append(("index", match.group(2).strip()))
+            pos = match.end()
+
+        offset_terms: list[str] = []
+        current_record = record
+        current_type = ""
+        index_nodes = iter(children(node))
+        for kind, token in tokens:
+            if kind == "field":
+                field = next((item for item in current_record.fields if item[0] == token), None)
+                if field is None:
+                    return self.error(node, f"offsetof field {token} is not present in {current_record.name}")
+                field_offset = current_record.field_offsets.get(token)
+                if field_offset is None:
+                    return self.error(node, f"Clang layout has no offset for {current_record.name}.{token}")
+                offset_terms.append(str(field_offset))
+                current_type = field[1]
+                nested_name = re.sub(r"\b(const|volatile|restrict|struct|union)\b", "", current_type).strip()
+                nested_name = re.sub(r"\[[^]]*\]", "", nested_name).strip()
+                nested_name = nested_name.rstrip("*").strip()
+                current_record = self.records.get(nested_name)
+            else:
+                array_match = re.match(r"^(.*?)\s*\[\s*(\d*)\s*\]", current_type)
+                if not array_match:
+                    return self.error(node, f"offsetof index {token} does not apply to an array field")
+                element_type = array_match.group(1).strip()
+                stride = self._c_type_size(element_type)
+                if stride is None:
+                    return self.error(node, f"cannot determine sizeof({element_type}) in offsetof")
+                idx_node = next(index_nodes, None)
+                index_expr = self.expr(idx_node) if idx_node is not None else token
+                offset_terms.append(f"(({index_expr}) * {stride})")
+                current_type = element_type
+                nested_name = re.sub(r"\b(const|volatile|restrict|struct|union)\b", "", current_type).strip().rstrip("*").strip()
+                current_record = self.records.get(nested_name)
+
+        if not offset_terms:
+            return "0"
+        return "(" + " + ".join(offset_terms) + ")"
+
     def expr(self, node: dict[str, Any] | None) -> str:
         if not node:
             return "nil"
@@ -589,6 +1058,30 @@ class CToLuau:
             return "nil"
         if k == "StringLiteral":
             return luau_string(node.get("value", ""))
+        if k == "PredefinedExpr":
+            name = node.get("name", "")
+            if name in {"__func__", "__FUNCTION__", "__PRETTY_FUNCTION__"}:
+                return luau_string(self.current_function)
+            if name == "__FILE__":
+                return luau_string(self.source.relative_to(self.root).as_posix())
+            if name == "__LINE__":
+                source_data = self._source_text_for_node(node)
+                loc = node.get("range", {}).get("begin", {})
+                line = loc.get("line")
+                if line is None and source_data is not None:
+                    line = source_data[0][:source_data[1]].count("\n") + 1
+                return str(line or 0)
+            if kids:
+                literal = kids[0].get("value")
+                if isinstance(literal, str):
+                    return luau_string(literal.strip('"'))
+            return self.error(node, f"unsupported predefined expression {name}")
+        if k == "OffsetOfExpr":
+            return self._offsetof(node)
+        if k == "StmtExpr":
+            return self._stmt_expr(node)
+        if self._is_attribute_node(node):
+            return "nil"
         if k == "UnaryOperator" and kids:
             val = self.expr(kids[0])
             if op == "&":
@@ -810,8 +1303,6 @@ class CToLuau:
             return self.expr(kids[0])
         if k == "VAArgExpr":
             return "(function() __c2luau_va_index += 1; return select(__c2luau_va_index, ...) end)()"
-        if k == "StmtExpr":
-            return self.error(node, "GNU statement expression requires a dedicated lowering")
         if k == "GNUNullExpr":
             return "nil"
         if k == "ImplicitValueInitExpr":
@@ -822,14 +1313,41 @@ class CToLuau:
 
     def decl_stmt(self, node: dict[str, Any]) -> None:
         for d in children(node):
-            if d.get("kind") != "VarDecl":
+            kind = d.get("kind")
+            if kind in {"RecordDecl", "TypedefDecl"} or self._is_attribute_node(d):
+                # Type declarations and declaration attributes have no runtime
+                # statement. Their type information is consumed by the metadata pass.
+                continue
+            if kind == "EnumDecl":
+                previous = -1
+                for item in children(d):
+                    if item.get("kind") != "EnumConstantDecl" or not item.get("name"):
+                        continue
+                    value = None
+                    for sub in children(item):
+                        raw = sub.get("value")
+                        if raw is not None:
+                            try:
+                                value = int(str(raw), 0)
+                            except ValueError:
+                                pass
+                            break
+                    if value is None:
+                        value = previous + 1
+                    previous = value
+                    enum_name = item["name"]
+                    self.locals.add(enum_name)
+                    self.local_types[enum_name] = "int"
+                    self.emit(f"local {clean_name(enum_name)} = {value}")
+                continue
+            if kind != "VarDecl":
                 self.error(d, "non-variable declaration in local declaration statement")
                 continue
             name = d.get("name", "_local")
             t = c_type(d)
             self.locals.add(name)
             self.local_types[name] = t
-            init_nodes = [x for x in children(d) if x.get("kind") not in {"FullComment", "AnnotateAttr"}]
+            init_nodes = [x for x in children(d) if not self._is_attribute_node(x)]
             init_node = init_nodes[-1] if init_nodes else None
             alloc_init = self.record_allocation(init_node, t) if init_node else None
             if type_is_byte_array(t) and init_node and init_node.get("kind") == "InitListExpr":
@@ -838,7 +1356,7 @@ class CToLuau:
                 self.emit(f"local {clean_name(name)} = {init}")
                 offset = 0
                 for item in children(init_node):
-                    if item.get("kind") not in {"ImplicitValueInitExpr"}:
+                    if item.get("kind") not in {"ImplicitValueInitExpr"} and not self._is_attribute_node(item):
                         self.emit(f"buffer.writeu8({clean_name(name)}, {offset}, {self.expr(item)})")
                     offset += 1
                 continue
@@ -1053,9 +1571,23 @@ class CToLuau:
             self.emit(f"{lv} = {rhs}")
         elif k in {"AttributedStmt", "CapturedStmt"} and kids:
             self.stmt(kids[-1])
-        elif k == "IndirectFieldDecl":
+        elif k == "IndirectFieldDecl" or self._is_attribute_node(node):
             pass
-        elif k in {"CallExpr", "UnaryOperator", "ConditionalOperator", "GenericSelectionExpr", "CStyleCastExpr", "ArraySubscriptExpr", "MemberExpr", "DeclRefExpr", "IntegerLiteral", "FloatingLiteral", "CharacterLiteral", "StringLiteral", "VAArgExpr", "BinaryOperator", "CompoundAssignOperator", "CXXBoolLiteralExpr", "GNUNullExpr"}:
+        elif k == "GCCAsmStmt":
+            # Inline assembly has no general Luau equivalent. Only a source-level
+            # empty asm template is a compiler barrier and has no runtime effect.
+            source_data = self._source_text_for_node(node)
+            tail = source_data[0][source_data[1]:] if source_data is not None else ""
+            asm_match = re.match(
+                r"\s*(?:__asm__|__asm|asm)(?:\s+(?:__volatile__|volatile))?\s*"
+                r"\(\s*\"\"\s*(?:::[^)]*)?\)",
+                tail,
+            )
+            if asm_match:
+                pass
+            else:
+                self.error(node, "non-empty inline assembly has no Luau lowering")
+        elif k in {"CallExpr", "UnaryOperator", "ConditionalOperator", "GenericSelectionExpr", "StmtExpr", "OffsetOfExpr", "PredefinedExpr", "CStyleCastExpr", "ArraySubscriptExpr", "MemberExpr", "DeclRefExpr", "IntegerLiteral", "FloatingLiteral", "CharacterLiteral", "StringLiteral", "VAArgExpr", "BinaryOperator", "CompoundAssignOperator", "CXXBoolLiteralExpr", "GNUNullExpr"}:
             # C expression statement (e.g. function call, ++i, or comma expression).
             self.emit(self.expr(node))
         else:
@@ -1181,7 +1713,7 @@ class CToLuau:
             target = clean_name(name)
         else:
             target = "shared." + clean_field(name)
-        init_nodes = [x for x in children(node) if x.get("kind") not in {"FullComment", "AnnotateAttr"}]
+        init_nodes = [x for x in children(node) if not self._is_attribute_node(x)]
         init_node = init_nodes[-1] if init_nodes else None
         typ = c_type(node)
         alloc_init = self.record_allocation(init_node, typ) if init_node else None
@@ -1907,6 +2439,96 @@ def find_included_c_fragments(root: Path, scan_sources: list[Path], include_dirs
     return included
 
 
+
+@dataclasses.dataclass
+class RobloxInstance:
+    """Small in-memory tree used to serialize a Roblox XML model (.rbxmx)."""
+    name: str
+    class_name: str = "Folder"
+    source: str | None = None
+    children: dict[str, "RobloxInstance"] = dataclasses.field(default_factory=dict)
+
+
+def write_rbxmx(out_root: Path, destination: Path, model_name: str) -> tuple[Path, int]:
+    """Bundle generated Luau files as a Studio-importable Roblox XML model.
+
+    Directory nodes with an init.luau become ModuleScripts whose children are
+    the other modules in that directory. This is important for `require()`:
+    the generated `platform` module is a ModuleScript with video/system/etc.
+    children, while `src` remains a Folder.
+    """
+    root_node = RobloxInstance(model_name, "Model")
+    module_count = 0
+    luau_files = sorted(p for p in out_root.rglob("*.luau") if p.is_file())
+    if not luau_files:
+        raise TranslationError(f"No generated .luau modules found under {out_root}")
+
+    for module_path in luau_files:
+        try:
+            relative = module_path.relative_to(out_root)
+        except ValueError:
+            continue
+        parts = relative.parts
+        if not parts:
+            continue
+        current = root_node
+        for folder_name in parts[:-1]:
+            child = current.children.get(folder_name)
+            if child is None:
+                child = RobloxInstance(folder_name, "Folder")
+                current.children[folder_name] = child
+            current = child
+
+        filename = parts[-1]
+        module_name = Path(filename).stem
+        source = module_path.read_text(encoding="utf-8")
+        if module_name == "init" and current is not root_node:
+            # Directory init modules are promoted to the directory's own
+            # ModuleScript, preserving child modules beneath it.
+            current.class_name = "ModuleScript"
+            current.source = source
+        else:
+            child = current.children.get(module_name)
+            if child is None:
+                child = RobloxInstance(module_name, "ModuleScript")
+                current.children[module_name] = child
+            if child.source is not None:
+                raise TranslationError(
+                    f"Duplicate Roblox ModuleScript source for {relative.as_posix()}"
+                )
+            child.class_name = "ModuleScript"
+            child.source = source
+        module_count += 1
+
+    # ModuleScripts may contain child instances in Roblox, which is how the
+    # generated package's `require(script.Parent.platform)` API is represented.
+    referent = 0
+    def emit_instance(parent: ET.Element, instance: RobloxInstance) -> None:
+        nonlocal referent
+        referent += 1
+        element = ET.SubElement(parent, "Item", {
+            "class": instance.class_name,
+            "referent": f"RBX{referent}",
+        })
+        properties = ET.SubElement(element, "Properties")
+        name = ET.SubElement(properties, "string", {"name": "Name"})
+        name.text = instance.name
+        archivable = ET.SubElement(properties, "bool", {"name": "Archivable"})
+        archivable.text = "true"
+        if instance.class_name == "ModuleScript":
+            source_property = ET.SubElement(properties, "ProtectedString", {"name": "Source"})
+            source_property.text = instance.source or ""
+        for child_name in sorted(instance.children):
+            emit_instance(element, instance.children[child_name])
+
+    document = ET.Element("roblox", {"version": "4"})
+    emit_instance(document, root_node)
+    ET.indent(document, space="  ")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    tree = ET.ElementTree(document)
+    tree.write(destination, encoding="utf-8", xml_declaration=True)
+    return destination, module_count
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Translate SRB2 C translation units to readable Luau using Clang AST.")
     ap.add_argument("--root", type=Path, default=Path.cwd(), help="SRB2 repository root")
@@ -1923,6 +2545,9 @@ def main() -> int:
     ap.add_argument("--strict", action="store_true", help="Fail on any AST construct not lowered by the backend")
     ap.add_argument("--continue-on-parse-error", action="store_true", help="Record and continue after Clang errors")
     ap.add_argument("--no-platform", action="store_true", help="Do not emit Roblox platform adapters")
+    ap.add_argument("--model-name", default="SRB2Luau", help="Name of the Roblox Model created in the .rbxmx export")
+    ap.add_argument("--rbxmx-out", type=Path, help="Roblox XML model output path (default: <out>/SRB2Luau.rbxmx)")
+    ap.add_argument("--no-rbxmx", action="store_true", help="Disable the default Roblox .rbxmx model export")
     args = ap.parse_args()
 
     root = args.root.resolve()
@@ -1980,6 +2605,20 @@ def main() -> int:
             if not args.continue_on_parse_error:
                 raise
 
+    # Attach target-ABI field offsets and sizes collected from Clang's record-layout
+    # dump. This enables compile-time offsetof lowering without guessing C packing.
+    for record in records.values():
+        tag = record.layout_tag or record.name
+        if tag in frontend.record_sizes_by_tag:
+            record.size_bytes = frontend.record_sizes_by_tag[tag]
+        if tag in frontend.record_field_offsets_by_tag:
+            record.field_offsets = dict(frontend.record_field_offsets_by_tag[tag])
+        if not record.field_offsets and record.source_file and record.source_line is not None:
+            key = (record.source_file, record.source_line)
+            record.field_offsets = dict(frontend.record_field_offsets_by_loc.get(key, {}))
+            if record.size_bytes is None:
+                record.size_bytes = frontend.record_sizes_by_loc.get(key)
+
     # Once all declarations are known, emit per-unit bodies in a second bounded-memory pass.
     # Function identifiers share the registry too, so declarations and calls cross files.
     all_symbols = globals_ | funcs
@@ -2011,11 +2650,15 @@ def main() -> int:
         "parse_failures": parse_failures,
         "unsupported_count": sum(x["unsupported_nodes"] for x in diagnostics),
         "unsupported_by_kind": {},
+        "curl_header_mode": frontend.curl_header_mode,
         "units": diagnostics,
         "notes": [
             "Clang handles preprocessing, macros, includes, conditional compilation, and C parsing.",
             "When available, compile_commands.json supplies the actual target's include paths and feature definitions.",
             "Textually included .c implementation fragments are folded into their including translation unit, not translated twice.",
+            "If libcurl development headers are unavailable or stale, d_netfil.c is retried with a parser-only declaration shim; this does not implement libcurl at runtime.",
+            "GNU statement expressions with local declarations and a value-producing final expression lower to scoped Luau closures; escaping control flow remains unsupported.",
+            "offsetof uses Clang target record-layout offsets for supported member designators.",
             "This backend is an AST translator, not a byte-for-byte C runtime; unsupported AST nodes are annotated and listed.",
             "C union active-member aliasing, general non-byte pointer arithmetic, static local storage duration, and arbitrary computed goto require dedicated runtime lowering.",
             "Unimplemented OS-specific I_*/SDL_* symbols route to marked platform compatibility stubs; those stubs are integration points, not a complete SDL implementation.",
@@ -2041,8 +2684,36 @@ def main() -> int:
     init_lines.append("platform.compat.bindVideo(platform.video)")
     init_lines.append("return shared")
     (out_root / "init.luau").write_text("\n".join(init_lines) + "\n", encoding="utf-8")
+
+    model_path: Path | None = None
+    model_modules = 0
+    if not args.no_rbxmx:
+        if args.rbxmx_out is None:
+            model_path = out_root / f"{args.model_name}.rbxmx"
+        else:
+            model_path = args.rbxmx_out if args.rbxmx_out.is_absolute() else (root / args.rbxmx_out)
+        model_path, model_modules = write_rbxmx(out_root, model_path, args.model_name)
+        report["roblox_model"] = {
+            "format": "rbxmx",
+            "path": str(model_path),
+            "model_name": args.model_name,
+            "module_scripts": model_modules,
+            "import_hint": "In Roblox Studio, use File > Insert from File and select this .rbxmx file.",
+            "require_example": f"local shared = require(workspace[{luau_string(args.model_name)}].init)",
+        }
+        import_instructions = (
+            f"# Roblox Studio import\n\n"
+            f"1. In Studio, choose **File → Insert from File…** and select `{model_path.name}`.\n"
+            f"2. The imported Model is named `{args.model_name}`. Its bootstrap ModuleScript is `init`.\n"
+            f"3. Start from a server-side Script with: `local shared = require(workspace[{luau_string(args.model_name)}].init)`.\n\n"
+            "The generated platform adapters contain explicit compatibility stubs. The model imports the translated modules, but it is not a finished playable Roblox port until the remaining C semantics and game-specific Roblox services/assets are integrated. See `translation-report.json` for translator diagnostics.\n"
+        )
+        (out_root / "ROBLOX_IMPORT.md").write_text(import_instructions, encoding="utf-8")
+
     (out_root / "translation-report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"Translated {len(parsed_sources)}/{len(sources)} files; unsupported AST nodes: {report['unsupported_count']}; parse failures: {len(parse_failures)}", file=sys.stderr)
+    if model_path is not None:
+        print(f"Created Roblox model: {model_path} ({model_modules} ModuleScripts)", file=sys.stderr)
     if parse_failures and not args.continue_on_parse_error:
         return 2
     if args.strict and report["unsupported_count"]:
