@@ -750,7 +750,7 @@ class OutParams:
 
 
 LIBC = {"strlen", "strcmp", "strncmp", "strcasecmp", "strncasecmp", "stricmp", "strnicmp", "strcpy", "strncpy", "strcat",
-        "strncat", "strlcpy", "strlcat", "strchr", "strrchr", "strstr", "strdup", "strtok", "sprintf", "snprintf", "vsprintf", "sscanf", "fputs", "fflush", "setvbuf",
+        "strncat", "strlcpy", "strlcat", "strchr", "strrchr", "strstr", "strdup", "strtok", "sprintf", "snprintf", "vsprintf", "sscanf", "fputs", "fflush", "setvbuf", "setlocale",
         "atoi", "toupper", "tolower", "isspace", "isdigit", "isalpha", "isalnum", "isupper", "islower", "isprint", "ispunct"}
 
 
@@ -2724,6 +2724,11 @@ end
 -- setvbuf as a successful no-op; output functions already write immediately.
 function libc.setvbuf(stream, bufferArg, mode, size): number
     return 0
+end
+-- Roblox has no process-wide C locale state. Use the portable C locale;
+-- this keeps startup's setlocale(LC_ALL, "") call well-defined.
+function libc.setlocale(category: number, locale: any): string
+    return "C"
 end
 
 local function assign(ref: any, value: number)
