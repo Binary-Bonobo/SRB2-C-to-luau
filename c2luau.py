@@ -2209,8 +2209,12 @@ class CToLuau:
         params = [x for x in children(node) if x.get("kind") == "ParmVarDecl"]
         body = next((x for x in children(node) if x.get("kind") == "CompoundStmt"), None)
         if not body: return
+        phase_started = time.perf_counter()
         self.collect_address_taken(body)
+        print(f"            {name}: address-taken scan {time.perf_counter() - phase_started:.2f}s", file=sys.stderr, flush=True)
+        phase_started = time.perf_counter()
         labels = self.collect_labels(body)
+        print(f"            {name}: label scan {time.perf_counter() - phase_started:.2f}s", file=sys.stderr, flush=True)
         self.goto_enabled = bool(labels)
         storage = node.get("storageClass", "")
         if name in {"FixedMul", "FixedDiv"}:
@@ -2247,7 +2251,10 @@ class CToLuau:
                 if pname in self.boxed_locals:
                     self.emit(f"local {clean_name(pname)} = {{ value = {clean_name(pname)} }}")
             self.out_returns = [clean_name(x) for x in node.get("c2luauReturns", [])]
+            body_started = time.perf_counter()
+            print(f"            {name}: statement emission started", file=sys.stderr, flush=True)
             self.stmt(body)
+            print(f"            {name}: statement emission completed in {time.perf_counter() - body_started:.2f}s", file=sys.stderr, flush=True)
             if self.out_returns:
                 self.emit(f"do return nil, {', '.join(self.out_returns)} end")
             self.out_returns = []
@@ -2356,12 +2363,21 @@ class CToLuau:
         # in the translation unit (for example console variable callbacks).
         # Emitting those initializers first captured the still-nil local function
         # slot and caused a nil call when the callback was invoked at startup.
-        for n in funcs:
+        print(f"        emitting {len(funcs)} functions and {len(globals_)} globals", file=sys.stderr, flush=True)
+        for function_index, n in enumerate(funcs, 1):
+            function_name = n.get("name") or f"<anonymous-{function_index}>"
+            function_started = time.perf_counter()
+            print(f"        [function {function_index}/{len(funcs)}] start {function_name}", file=sys.stderr, flush=True)
             self.function(n)
+            print(f"        [function {function_index}/{len(funcs)}] done {function_name} in {time.perf_counter() - function_started:.2f}s", file=sys.stderr, flush=True)
         if funcs:
             self.emit()
-        for n in globals_:
+        for global_index, n in enumerate(globals_, 1):
+            global_name = n.get("name") or f"<anonymous-global-{global_index}>"
+            global_started = time.perf_counter()
+            print(f"        [global {global_index}/{len(globals_)}] start {global_name}", file=sys.stderr, flush=True)
             self.global_decl(n)
+            print(f"        [global {global_index}/{len(globals_)}] done {global_name} in {time.perf_counter() - global_started:.2f}s", file=sys.stderr, flush=True)
         if globals_: self.emit()
         if self.errors:
             self.emit()
@@ -3403,6 +3419,7 @@ def write_rbxmx(
 
     # ModuleScripts may contain child instances in Roblox, which is how the
     # generated package's `require(script.Parent.platform)` API is represented.
+    print(f"    RBXMX: loaded {module_count} Luau modules; serializing Roblox instance tree", file=sys.stderr, flush=True)
     referent = 0
     def emit_instance(parent: ET.Element, instance: RobloxInstance) -> None:
         nonlocal referent
@@ -3423,11 +3440,17 @@ def write_rbxmx(
             emit_instance(element, instance.children[child_name])
 
     document = ET.Element("roblox", {"version": "4"})
+    xml_started = time.perf_counter()
     emit_instance(document, root_node)
+    print(f"    RBXMX: instance tree built in {time.perf_counter() - xml_started:.2f}s; indenting XML", file=sys.stderr, flush=True)
+    indent_started = time.perf_counter()
     ET.indent(document, space="  ")
+    print(f"    RBXMX: XML indentation completed in {time.perf_counter() - indent_started:.2f}s; writing file", file=sys.stderr, flush=True)
     destination.parent.mkdir(parents=True, exist_ok=True)
     tree = ET.ElementTree(document)
+    write_started = time.perf_counter()
     tree.write(destination, encoding="utf-8", xml_declaration=True)
+    print(f"    RBXMX: file write completed in {time.perf_counter() - write_started:.2f}s", file=sys.stderr, flush=True)
     return destination, module_count
 
 def main() -> int:
