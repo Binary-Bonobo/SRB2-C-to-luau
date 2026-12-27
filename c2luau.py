@@ -549,6 +549,27 @@ class CToLuau:
             return self.error(node, f"unsupported binary operator {op}")
         if k == "ConditionalOperator" and len(kids) >= 3:
             return f"(if {self.expr(kids[0])} then {self.expr(kids[1])} else {self.expr(kids[2])})"
+        if k == "GenericSelectionExpr":
+            # C11 _Generic's controlling expression is unevaluated. Clang
+            # stores it first, followed by the result type and association
+            # nodes; exactly one association carries `selected: true`.
+            # Only the selected association's expression participates in the
+            # generated program, so do not translate (or evaluate) any of the
+            # other associations.
+            associations = [
+                child for child in kids
+                if child.get("associationKind") in {"case", "default"}
+            ]
+            selected = [child for child in associations if child.get("selected") is True]
+            if len(selected) != 1:
+                return self.error(
+                    node,
+                    "generic selection must contain exactly one selected association",
+                )
+            selected_children = children(selected[0])
+            if not selected_children:
+                return self.error(node, "selected generic association has no expression")
+            return self.expr(selected_children[-1])
         if k == "MemberExpr" and kids:
             base = self.expr(kids[0])
             name = clean_field(node.get("name", "field"))
@@ -881,7 +902,7 @@ class CToLuau:
             self.stmt(kids[-1])
         elif k == "IndirectFieldDecl":
             pass
-        elif k in {"CallExpr", "UnaryOperator", "ConditionalOperator", "CStyleCastExpr", "ArraySubscriptExpr", "MemberExpr", "DeclRefExpr", "IntegerLiteral", "FloatingLiteral", "CharacterLiteral", "StringLiteral", "VAArgExpr", "BinaryOperator", "CompoundAssignOperator", "CXXBoolLiteralExpr", "GNUNullExpr"}:
+        elif k in {"CallExpr", "UnaryOperator", "ConditionalOperator", "GenericSelectionExpr", "CStyleCastExpr", "ArraySubscriptExpr", "MemberExpr", "DeclRefExpr", "IntegerLiteral", "FloatingLiteral", "CharacterLiteral", "StringLiteral", "VAArgExpr", "BinaryOperator", "CompoundAssignOperator", "CXXBoolLiteralExpr", "GNUNullExpr"}:
             # C expression statement (e.g. function call, ++i, or comma expression).
             self.emit(self.expr(node))
         else:
