@@ -112,12 +112,12 @@ def is_null_pointer_value(node: dict[str, Any]) -> bool:
 
 def type_is_byte_pointer(t: str) -> bool:
     t = t.replace("const ", "").replace("volatile ", "")
-    return bool(re.search(r"\b(UINT8|uint8_t|unsigned char|BYTE|byte)\s*\*\s*$", t))
+    return bool(re.search(r"\b(UINT8|uint8_t|unsigned char|signed char|char|BYTE|byte)\s*\*\s*$", t))
 
 
 def type_is_byte_array(t: str) -> bool:
     t = t.replace("const ", "").replace("volatile ", "")
-    return bool(re.search(r"\b(UINT8|uint8_t|unsigned char|BYTE|byte)\s*(?:\[[^]]*\])+", t))
+    return bool(re.search(r"\b(UINT8|uint8_t|unsigned char|signed char|char|BYTE|byte)\s*(?:\[[^]]*\])+", t))
 
 
 def byte_array_size(t: str) -> int | None:
@@ -144,6 +144,8 @@ def luau_type(t: str, *, is_union: bool = False) -> str:
         return "any"
     if "(*)" in t or re.search(r"\(\s*\*", t):
         return "((...any) -> any)?"
+    if re.match(r"^(signed )?char \*$", t):
+        return "string?"
     if type_is_byte_pointer(t):
         return "buffer?"
     if type_is_byte_array(t):
@@ -613,6 +615,123 @@ class ClangFrontend:
             raise TranslationError(f"Clang returned invalid AST JSON for {path}: {e}") from e
 
 
+class OutParams:
+    """Whole-program pass: pointer parameters that can become extra return values.
+
+    A parameter qualifies when its function only ever reads or writes `*p`, every
+    call passes `&something` free of side effects, and the function itself is
+    never used as a value.
+    """
+    SCALAR = re.compile(r"^(int|unsigned int|short|unsigned short|long|unsigned long|float|double|boolean|fixed_t|angle_t|tic_t|u?int(8|16|32|64)_t|U?INT(16|32|64)) \*$")
+
+    def __init__(self):
+        self.candidates: dict[str, set[int]] = {}
+        self.rejected: set[tuple[str, int]] = set()
+        self.escaped: set[str] = set()
+
+    @staticmethod
+    def key(ref: dict[str, Any], statics: set[str], unit: str) -> str:
+        name = ref.get("name", "")
+        return f"{unit}::{name}" if name in statics else name
+
+    @staticmethod
+    def statics_of(ast: dict[str, Any]) -> set[str]:
+        return {n.get("name") for n in children(ast) if n.get("kind") == "FunctionDecl" and n.get("storageClass") == "static"}
+
+    def collect(self, ast: dict[str, Any], unit: str) -> None:
+        statics = self.statics_of(ast)
+        stack = [ast]
+        while stack:
+            node = stack.pop()
+            kids = children(node)
+            kind = node.get("kind")
+            if kind == "FunctionDecl" and any(k.get("kind") == "CompoundStmt" for k in kids):
+                self._definition(node, self.key(node, statics, unit))
+            if kind == "CallExpr" and kids:
+                callee = strip_implicit(kids[0])
+                ref = callee.get("referencedDecl", {})
+                if ref.get("kind") == "FunctionDecl":
+                    key = self.key(ref, statics, unit)
+                    for i, arg in enumerate(kids[1:]):
+                        arg = strip_implicit(arg)
+                        if not (arg.get("kind") == "UnaryOperator" and arg.get("opcode") == "&" and self._pure(arg)):
+                            self.rejected.add((key, i))
+                    stack.extend(kids[1:])
+                    continue
+            if kind == "DeclRefExpr" and node.get("referencedDecl", {}).get("kind") == "FunctionDecl":
+                self.escaped.add(self.key(node["referencedDecl"], statics, unit))
+            stack.extend(kids)
+
+    def _pure(self, node: dict[str, Any]) -> bool:
+        if node.get("kind") in {"CallExpr", "CompoundAssignOperator"} or node.get("opcode") in {"=", "++", "--"}:
+            return False
+        return all(self._pure(k) for k in children(node))
+
+    def _definition(self, node: dict[str, Any], key: str) -> None:
+        params = [k for k in children(node) if k.get("kind") == "ParmVarDecl"]
+        for i, param in enumerate(params):
+            if not param.get("name") or not self.SCALAR.match(c_type(param)):
+                continue
+            total, derefs = 0, 0
+            stack = [node]
+            while stack:
+                n = stack.pop()
+                kids = children(n)
+                stack.extend(kids)
+                if n.get("kind") == "DeclRefExpr" and n.get("referencedDecl", {}).get("id") == param.get("id"):
+                    total += 1
+                if n.get("kind") == "UnaryOperator" and n.get("opcode") == "*" and kids:
+                    if strip_implicit(kids[0]).get("referencedDecl", {}).get("id") == param.get("id"):
+                        derefs += 1
+            if total and total == derefs:
+                self.candidates.setdefault(key, set()).add(i)
+
+    def indexes(self, key: str) -> list[int]:
+        if key in self.escaped:
+            return []
+        return sorted(i for i in self.candidates.get(key, ()) if (key, i) not in self.rejected)
+
+    def rewrite(self, ast: dict[str, Any], unit: str) -> None:
+        """Annotate the AST so the emitter treats qualifying pointers as plain values."""
+        statics = self.statics_of(ast)
+        stack = [ast]
+        while stack:
+            node = stack.pop()
+            kids = children(node)
+            stack.extend(kids)
+            if node.get("kind") == "CallExpr" and kids:
+                ref = strip_implicit(kids[0]).get("referencedDecl", {})
+                if ref.get("kind") == "FunctionDecl":
+                    found = [i for i in self.indexes(self.key(ref, statics, unit)) if i + 1 < len(kids)]
+                    if found:
+                        node["c2luauOut"] = found
+                        for i in found:
+                            strip_implicit(kids[i + 1])["c2luauOut"] = True
+            if node.get("kind") == "FunctionDecl" and any(k.get("kind") == "CompoundStmt" for k in kids):
+                params = [k for k in kids if k.get("kind") == "ParmVarDecl"]
+                found = self.indexes(self.key(node, statics, unit))
+                if found:
+                    node["c2luauReturns"] = [params[i]["name"] for i in found]
+                    self._values(node, {params[i]["id"] for i in found})
+
+    def _values(self, node: dict[str, Any], ids: set[str]) -> None:
+        kids = children(node)
+        if node.get("kind") == "UnaryOperator" and node.get("opcode") == "*" and kids:
+            ref = strip_implicit(kids[0]).get("referencedDecl", {})
+            if ref.get("id") in ids:
+                typ = node.get("type", {})
+                node.clear()
+                node.update(kind="DeclRefExpr", type=typ, referencedDecl=ref)
+                return
+        for kid in kids:
+            self._values(kid, ids)
+
+
+LIBC = {"strlen", "strcmp", "strncmp", "strcasecmp", "strncasecmp", "stricmp", "strnicmp", "strcpy", "strncpy", "strcat",
+        "strncat", "strlcpy", "strlcat", "strchr", "strrchr", "strstr", "strdup", "strtok", "sprintf", "snprintf", "sscanf",
+        "atoi", "toupper", "tolower", "isspace", "isdigit", "isalpha", "isalnum", "isupper", "islower", "isprint", "ispunct"}
+
+
 class CToLuau:
     def __init__(self, root: Path, ast: dict[str, Any], source: Path, out_root: Path,
                  globals_registry: set[str], global_types: dict[str, str], known_functions: set[str],
@@ -639,6 +758,7 @@ class CToLuau:
         self.local_types: dict[str, str] = {}
         self.static_names: set[str] = set()
         self.pack_statics = False
+        self.out_returns: list[str] = []
         self.current_function = ""
         self.loop_depth = 0
         self.switch_depth = 0
@@ -816,6 +936,29 @@ class CToLuau:
         kind = node.get("kind", "")
         return kind.endswith("Attr") or kind in {"FullComment", "AnnotateAttr"}
 
+    @staticmethod
+    def int_division(op: str, typ: str, l: str, r: str) -> str | None:
+        """C integer / and % truncate toward zero; Luau's operators do not."""
+        if op not in {"/", "%"} or re.search(r"float|double|\*", typ):
+            return None
+        return f"(math.modf({l} / {r}))" if op == "/" else f"math.fmod({l}, {r})"
+
+    @staticmethod
+    def as_int(node: dict[str, Any], condition: str) -> str:
+        """A C comparison is the integer 0 or 1 wherever it is used as a value."""
+        return condition if node.get("c2luauCond") else f"(if {condition} then 1 else 0)"
+
+    def truth(self, node: dict[str, Any] | None) -> str:
+        """A C condition. Luau treats 0 as true, so integers need an explicit test."""
+        if not node:
+            return "true"
+        inner = strip_implicit(node)
+        inner["c2luauCond"] = True  # keep comparisons as Luau booleans here
+        text = self.expr(node)
+        if inner.get("opcode") in {"==", "!=", "<", "<=", ">", ">=", "&&", "||", "!"} or type_is_pointer(c_type(inner)):
+            return text
+        return f"platform.libc.truthy({text})"
+
     def _expression_has_side_effects(self, node: dict[str, Any] | None) -> bool:
         """Whether evaluating a C expression can change observable program state.
 
@@ -847,10 +990,28 @@ class CToLuau:
             return True
         return any(self._expression_has_side_effects(child) for child in kids)
 
+    def _out_call(self, node: dict[str, Any], keep_result: bool) -> str:
+        """A call whose out-pointers come back as extra return values."""
+        kids = children(node)
+        args = [self.expr(x) for x in kids[1:]]
+        stores, names = [], []
+        for n, i in enumerate(node["c2luauOut"]):
+            target = strip_implicit(children(strip_implicit(kids[i + 1]))[0])
+            args[i] = self.expr(target)
+            names.append(f"__o{n}")
+            stores.append(self.store(self.lvalue(target), f"__o{n}"))
+        plain = dict(node)
+        del plain["c2luauOut"]
+        head = self.expr(plain).split("(", 1)[0]
+        body = f"local __r, {', '.join(names)} = {head}({', '.join(args)}); " + "; ".join(stores)
+        return f"(function() {body}; return __r end)()" if keep_result else f"do {body} end"
+
     def _expression_statement(self, node: dict[str, Any] | None) -> str | None:
         """Return a valid Luau statement for a C full-expression, or None if pure."""
         if not self._expression_has_side_effects(node):
             return None
+        if strip_implicit(node).get("c2luauOut"):
+            return self._out_call(strip_implicit(node), False)  # no closure needed
         expression = self.expr(node)
         # Luau only accepts calls and assignments as expression statements. The
         # do/local wrapper is valid for every expression shape while preserving
@@ -1282,7 +1443,7 @@ class CToLuau:
                 if target.get("kind") == "DeclRefExpr":
                     ref = target.get("referencedDecl", {})
                     name = ref.get("name", "value")
-                    if name in self.boxed_locals:
+                    if name in self.boxed_locals and name in self.locals:
                         return clean_name(name)
                 if target.get("kind") == "ArraySubscriptExpr" and self.is_byte_subscript(target):
                     base, index = children(target)[:2]
@@ -1293,7 +1454,9 @@ class CToLuau:
                     return self.lvalue(target)
                 # Non-local scalar lvalues use an explicit read/write reference.
                 lv = self.lvalue(target)
-                if lv != val:
+                if "[" in target_type:
+                    return val
+                if target.get("kind") in {"DeclRefExpr", "MemberExpr", "ArraySubscriptExpr"} or lv != val:
                     return "{ __c2luau_ref = true, get = function() return " + lv + " end, set = function(v) " + lv + " = v end }"
                 return "{ value = " + val + " }"
             if op == "*":
@@ -1304,12 +1467,18 @@ class CToLuau:
                     return val
                 return f"platform.system.deref({val})" if ptype.endswith("*") else val
             if op == "!":
-                return "(not (" + val + "))"
+                return self.as_int(node, "(not (" + self.truth(kids[0]) + "))")
             if op == "~":
                 return "bit32.bnot(" + val + ")"
             if op in {"++", "--"}:
                 lv = self.lvalue(kids[0]); sign = "+" if op == "++" else "-"
-                return f"(function() {self.store(lv, f'{lv} {sign} 1')}; return {lv} end)()"
+                if type_is_byte_pointer(c_type(kids[0])):
+                    moved = f"platform.system.ptr_add({lv}, {1 if op == '++' else -1})"
+                else:
+                    moved = f"{lv} {sign} 1"
+                if node.get("isPostfix"):
+                    return f"(function() local __v = {lv}; {self.store(lv, moved)}; return __v end)()"
+                return f"(function() {self.store(lv, moved)}; return {lv} end)()"
             if op == "-":
                 return "(-" + val + ")"
             if op == "+":
@@ -1351,7 +1520,7 @@ class CToLuau:
                     if op == ">>=" and ("unsigned" in c_type(left) or c_type(left).startswith(("UINT", "uint"))): mapfn = "rshift"
                     rhs = f"bit32.{mapfn}({lv}, {r})"
                 else:
-                    rhs = f"({lv} {op[:-1]} {r})"
+                    rhs = self.int_division(op[:-1], c_type(left), lv, r) or f"({lv} {op[:-1]} {r})"
                 return f"(function() {self.store(lv, rhs)}; return {lv} end)()"
             left_type = c_type(left)
             right_type = c_type(right)
@@ -1372,13 +1541,19 @@ class CToLuau:
                 return f"platform.system.record_ptr_add({l}, {r})"
             if op == "+" and self.is_record_pointer(right_type):
                 return f"platform.system.record_ptr_add({r}, {l})"
+            truncated = self.int_division(op, c_type(node), l, r)
+            if truncated:
+                return truncated
             binops = {"+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "&&", "||"}
             if op in binops:
                 if op in {"==", "!=", "<", "<=", ">", ">="} and type_is_byte_pointer(left_type) and type_is_byte_pointer(right_type):
                     cmp_name = {"==": "eq", "!=": "ne", "<": "lt", "<=": "le", ">": "gt", ">=": "ge"}[op]
-                    return f"platform.system.ptr_compare({l}, {r}, {luau_string(cmp_name)})"
+                    return self.as_int(node, f"platform.system.ptr_compare({l}, {r}, {luau_string(cmp_name)})")
                 luau_op = "and" if op == "&&" else "or" if op == "||" else "~=" if op == "!=" else op
-                return f"({l} {luau_op} {r})"
+                if op in {"&&", "||"}:
+                    l, r = self.truth(left), self.truth(right)
+                text = f"({l} {luau_op} {r})"
+                return text if op in {"+", "-", "*", "/", "%"} else self.as_int(node, text)
             bitops = {"&": "band", "|": "bor", "^": "bxor", "<<": "lshift", ">>": "arshift"}
             if op in bitops:
                 bitfn = bitops[op]
@@ -1388,7 +1563,7 @@ class CToLuau:
                 return f"bit32.{bitfn}({l}, {r})"
             return self.error(node, f"unsupported binary operator {op}")
         if k == "ConditionalOperator" and len(kids) >= 3:
-            return f"(if {self.expr(kids[0])} then {self.expr(kids[1])} else {self.expr(kids[2])})"
+            return f"(if {self.truth(kids[0])} then {self.expr(kids[1])} else {self.expr(kids[2])})"
         if k == "GenericSelectionExpr":
             # C11 _Generic's controlling expression is unevaluated. Clang
             # stores it first, followed by the result type and association
@@ -1426,6 +1601,8 @@ class CToLuau:
             if self.is_byte_subscript(node):
                 return f"platform.system.ptr_readu8({self.expr(base)}, {self.expr(index)})"
             return f"{self.expr(base)}[({self.expr(index)} + 1)]"
+        if k == "CallExpr" and node.get("c2luauOut"):
+            return self._out_call(node, True)
         if k == "CallExpr" and kids:
             callee = strip_implicit(kids[0])
             fn = self.expr(kids[0])
@@ -1458,6 +1635,8 @@ class CToLuau:
                 return "math.sin(" + (args[0] if args else "0") + ")"
             if name in {"cos", "cosf"}:
                 return "math.cos(" + (args[0] if args else "0") + ")"
+            if name in LIBC:
+                return f"platform.libc.{name}({', '.join(args)})"
             if name in {"memset", "memcpy", "memcmp"}:
                 return f"platform.system.{name}({', '.join(args)})"
             if name not in self.defined_functions and name.startswith(EXTERNAL_PLATFORM_PREFIXES):
@@ -1514,6 +1693,11 @@ class CToLuau:
             return self.expr(kids[0])
         return self.error(node, f"unsupported expression node {k}")
 
+    def char_array(self, typ: str, literal: dict[str, Any]) -> str:
+        text = self.expr(literal)
+        size = byte_array_size(typ) or len(c_literal_bytes(literal.get("value", ""))) + 1
+        return f"platform.libc.chars({size}, {text})"
+
     def decl_stmt(self, node: dict[str, Any]) -> None:
         for d in children(node):
             kind = d.get("kind")
@@ -1553,6 +1737,8 @@ class CToLuau:
             init_nodes = [x for x in children(d) if not self._is_attribute_node(x)]
             init_node = init_nodes[-1] if init_nodes else None
             alloc_init = self.record_allocation(init_node, t) if init_node else None
+            if type_is_byte_array(t) and init_node and init_node.get("kind") == "StringLiteral":
+                alloc_init = self.char_array(t, init_node)
             if type_is_byte_array(t) and init_node and init_node.get("kind") == "InitListExpr":
                 size = byte_array_size(t) or len(children(init_node))
                 init = f"buffer.create({size})"
@@ -1585,7 +1771,7 @@ class CToLuau:
         return out
 
     def collect_address_taken(self, node: dict[str, Any]) -> None:
-        if node.get("kind") == "UnaryOperator" and node.get("opcode") == "&":
+        if node.get("kind") == "UnaryOperator" and node.get("opcode") == "&" and not node.get("c2luauOut"):
             kids = children(node)
             if kids:
                 target = strip_implicit(kids[0])
@@ -1612,6 +1798,9 @@ class CToLuau:
             for x in kids: self.stmt(x)
         elif k == "DeclStmt":
             self.decl_stmt(node)
+        elif k == "ReturnStmt" and self.out_returns:
+            value = self.expr(kids[0]) if kids else "nil"
+            self.emit(f"do return {value}, {', '.join(self.out_returns)} end")
         elif k == "ReturnStmt":
             if kids and self.current_return_type:
                 value = self.record_allocation(kids[0], self.current_return_type) or self.expr(kids[0])
@@ -1626,7 +1815,7 @@ class CToLuau:
             cond = kids[offset] if len(kids) > offset else None
             then = kids[offset + 1] if len(kids) > offset + 1 else None
             other = kids[offset + 2] if len(kids) > offset + 2 else None
-            self.emit("if " + self.expr(cond) + " then")
+            self.emit("if " + self.truth(cond) + " then")
             with self.block():
                 if then: self.stmt(then)
             if other:
@@ -1636,7 +1825,7 @@ class CToLuau:
         elif k in {"WhileStmt", "DoStmt"}:
             if k == "WhileStmt":
                 cond = kids[0] if kids else None; body = kids[1] if len(kids) > 1 else None
-                cond_text = self.expr(cond)
+                cond_text = self.truth(cond)
                 if self.goto_enabled: cond_text = f"({cond_text}) and (__goto_label == nil)"
                 self.emit("while " + cond_text + " do")
                 with self.block():
@@ -1657,7 +1846,7 @@ class CToLuau:
                     if body: self.stmt(body)
                     self.loop_contexts.pop()
                     self.control_stack.pop()
-                until_text = self.expr(cond)
+                until_text = "not " + self.truth(cond)  # C repeats while true
                 if self.goto_enabled: until_text = f"({until_text}) or (__goto_label ~= nil)"
                 self.emit("until " + until_text)
         elif k == "ForStmt":
@@ -1668,7 +1857,7 @@ class CToLuau:
                 self.decl_stmt(init)
             elif init.get("kind") != "NullStmt":
                 self._emit_expression_statement(init)
-            cond_text = self.expr(cond) if cond.get("kind") != "NullStmt" else "true"
+            cond_text = self.truth(cond) if cond.get("kind") != "NullStmt" else "true"
             if self.goto_enabled: cond_text = f"({cond_text}) and (__goto_label == nil)"
             inc_text = self._expression_statement(inc) if inc.get("kind") != "NullStmt" else None
             self.emit("while " + cond_text + " do")
@@ -1770,7 +1959,7 @@ class CToLuau:
                     if op == ">>=" and ("unsigned" in left_type or left_type.startswith(("UINT", "uint"))): fn = "rshift"
                     rhs = f"bit32.{fn}({lv}, {rhs})"
                 else:
-                    rhs = f"{lv} {op[:-1]} {rhs}"
+                    rhs = self.int_division(op[:-1], left_type, lv, rhs) or f"{lv} {op[:-1]} {rhs}"
             self.emit(self.store(lv, rhs))
         elif k in {"AttributedStmt", "CapturedStmt"} and kids:
             self.stmt(kids[-1])
@@ -1920,7 +2109,11 @@ class CToLuau:
                 pname = p.get("name") or ""
                 if pname in self.boxed_locals:
                     self.emit(f"local {clean_name(pname)} = {{ value = {clean_name(pname)} }}")
+            self.out_returns = [clean_name(x) for x in node.get("c2luauReturns", [])]
             self.stmt(body)
+            if self.out_returns:
+                self.emit(f"do return nil, {', '.join(self.out_returns)} end")
+            self.out_returns = []
         self.emit("end")
         self.emit()
 
@@ -1939,6 +2132,8 @@ class CToLuau:
         init_node = init_nodes[-1] if init_nodes else None
         typ = c_type(node)
         alloc_init = self.record_allocation(init_node, typ) if init_node else None
+        if type_is_byte_array(typ) and init_node and init_node.get("kind") == "StringLiteral":
+            alloc_init = self.char_array(typ, init_node)
         if type_is_byte_array(typ) and init_node and init_node.get("kind") == "InitListExpr":
             size = byte_array_size(typ) or len(children(init_node))
             self.emit(f"{target} = buffer.create({size})")
@@ -2190,6 +2385,181 @@ def write_registry(out_root: Path, names: set[str], types: dict[str, str]) -> No
     (out_root / "shared_registry.luau").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+LIBC_LUAU = r'''--!optimize 2
+-- The parts of the C library the engine uses. A C string is a Luau string,
+-- a buffer, or a { buf, off } pointer into one.
+local libc = {}
+
+local function parts(p: any): (buffer, number)
+    if type(p) == "string" then return buffer.fromstring(p .. "\0"), 0 end
+    if typeof(p) == "buffer" then return p, 0 end
+    return p.buf, p.off
+end
+local function read(p: any): string
+    if type(p) == "string" then return (string.match(p, "^%Z*")) end
+    local b, o = parts(p)
+    local e = o
+    while e < buffer.len(b) and buffer.readu8(b, e) ~= 0 do e += 1 end
+    return buffer.readstring(b, o, e - o)
+end
+libc.read = read
+local function write(dest: any, text: string, limit: number?)
+    assert(type(dest) ~= "string", "write into a string literal")
+    local b, o = parts(dest)
+    local n = math.min(#text, (limit or math.huge) - 1, buffer.len(b) - o - 1)
+    if n < 0 then return end
+    buffer.writestring(b, o, text, n)
+    buffer.writeu8(b, o + n, 0)
+end
+function libc.chars(size: number, text: string): buffer
+    local b = buffer.create(size)
+    buffer.writestring(b, 0, text, math.min(#text, size))
+    return b
+end
+function libc.truthy(v: any): boolean return v ~= nil and v ~= false and v ~= 0 end
+
+function libc.strlen(s) return #read(s) end
+local function compare(a: string, b: string): number
+    return if a == b then 0 elseif a < b then -1 else 1
+end
+function libc.strcmp(a, b) return compare(read(a), read(b)) end
+function libc.strncmp(a, b, n) return compare(string.sub(read(a), 1, n), string.sub(read(b), 1, n)) end
+function libc.strcasecmp(a, b) return compare(string.lower(read(a)), string.lower(read(b))) end
+function libc.strncasecmp(a, b, n)
+    return compare(string.lower(string.sub(read(a), 1, n)), string.lower(string.sub(read(b), 1, n)))
+end
+libc.stricmp, libc.strnicmp = libc.strcasecmp, libc.strncasecmp
+function libc.strcpy(d, s) write(d, read(s)); return d end
+function libc.strncpy(d, s, n)
+    local b, o = parts(d)
+    local text = read(s)
+    for i = 0, math.min(n, buffer.len(b) - o) - 1 do
+        buffer.writeu8(b, o + i, string.byte(text, i + 1) or 0)
+    end
+    return d
+end
+function libc.strcat(d, s) write(d, read(d) .. read(s)); return d end
+function libc.strncat(d, s, n) write(d, read(d) .. string.sub(read(s), 1, n)); return d end
+function libc.strlcpy(d, s, n) local t = read(s); write(d, t, n); return #t end
+function libc.strlcat(d, s, n)
+    local head, tail = read(d), read(s)
+    write(d, head .. tail, n)
+    return #head + #tail
+end
+local function at(s: any, index: number)
+    local b, o = parts(s)
+    return { buf = b, off = o + index }
+end
+function libc.strchr(s, c)
+    local text = read(s)
+    local i = if c == 0 then #text + 1 else string.find(text, string.char(c % 256), 1, true)
+    return i and at(s, i - 1)
+end
+function libc.strrchr(s, c)
+    local text = read(s) .. "\0"
+    for i = #text, 1, -1 do
+        if string.byte(text, i) == c % 256 then return at(s, i - 1) end
+    end
+    return nil
+end
+function libc.strstr(s, needle)
+    local i = string.find(read(s), read(needle), 1, true)
+    return i and at(s, i - 1)
+end
+function libc.strdup(s) local t = read(s); return libc.chars(#t + 1, t) end
+
+local token_rest: any = nil
+function libc.strtok(s, delimiters)
+    if s ~= nil then token_rest = at(s, 0) end
+    if token_rest == nil then return nil end
+    local b, o = token_rest.buf, token_rest.off
+    local set = read(delimiters)
+    local function delimiter(c) return string.find(set, string.char(c), 1, true) ~= nil end
+    while buffer.readu8(b, o) ~= 0 and delimiter(buffer.readu8(b, o)) do o += 1 end
+    if buffer.readu8(b, o) == 0 then token_rest = nil; return nil end
+    local e = o
+    while buffer.readu8(b, e) ~= 0 and not delimiter(buffer.readu8(b, e)) do e += 1 end
+    if buffer.readu8(b, e) == 0 then
+        token_rest = nil
+    else
+        buffer.writeu8(b, e, 0)
+        token_rest = { buf = b, off = e + 1 }
+    end
+    return { buf = b, off = o }
+end
+
+local function format(fmt: any, ...): string
+    local args, n, i = table.pack(...), 0, 0
+    local function take() n += 1; return args[n] end
+    return (string.gsub(read(fmt), "%%([-+ #0]*)([%d*]*)(%.?[%d*]*)[hlzjt]*([%a%%])", function(flags, width, precision, kind)
+        if kind == "%" then return "%" end
+        if width == "*" then width = tostring(take()) end
+        if precision == ".*" then precision = "." .. tostring(take()) end
+        local value = take()
+        if kind == "s" then value = if value == nil then "(null)" else read(value)
+        elseif kind == "c" then value = value % 256
+        elseif kind == "u" or kind == "i" then kind = "d"
+        elseif kind == "p" then return "0x0" end
+        if kind == "d" or kind == "x" or kind == "X" then
+            if type(value) == "boolean" then value = if value then 1 else 0 end
+            value = math.modf(value)
+        end
+        return string.format("%" .. flags .. width .. precision .. kind, value)
+    end))
+end
+function libc.sprintf(d, fmt, ...) local t = format(fmt, ...); write(d, t); return #t end
+function libc.snprintf(d, n, fmt, ...)
+    local t = format(fmt, ...)
+    if n > 0 then write(d, t, n) end
+    return #t
+end
+
+local function assign(ref: any, value: number)
+    if ref.__c2luau_ref then ref.set(value) else ref.value = value end
+end
+function libc.sscanf(source, fmt, ...)
+    local text, pattern, out = read(source), read(fmt), table.pack(...)
+    local position, filled, i = 1, 0, 1
+    while i <= #pattern do
+        local c = string.sub(pattern, i, i)
+        if c == "%" then
+            local skip, width, kind, after = string.match(pattern, "^(%*?)(%d*)[hlz]*([%a])()", i + 1)
+            assert(kind == "d" or kind == "i" or kind == "u" or kind == "s" or kind == "x", "unsupported sscanf format")
+            position = string.match(text, "^%s*()", position)
+            local class = if kind == "s" then "^%S+" elseif kind == "x" then "^%x+" else "^[-+]?%d+"
+            local found = string.match(text, class, position)
+            if not found then break end
+            if width ~= "" then found = string.sub(found, 1, tonumber(width)) end
+            position += #found
+            if skip == "" then
+                filled += 1
+                if kind == "s" then write(out[filled], found) else assign(out[filled], tonumber(found, if kind == "x" then 16 else 10)) end
+            end
+            i = after
+        elseif string.match(c, "%s") then
+            position = string.match(text, "^%s*()", position)
+            i += 1
+        else
+            if string.sub(text, position, position) ~= c then break end
+            position += 1
+            i += 1
+        end
+    end
+    return filled
+end
+function libc.atoi(s) return tonumber(string.match(read(s), "^%s*([-+]?%d+)")) or 0 end
+function libc.toupper(c) return if c >= 97 and c <= 122 then c - 32 else c end
+function libc.tolower(c) return if c >= 65 and c <= 90 then c + 32 else c end
+for name, class in { isspace = "%s", isdigit = "%d", isalpha = "%a", isalnum = "%w", isupper = "%u",
+    islower = "%l", isprint = "[%g ]", ispunct = "%p" } do
+    libc[name] = function(c)
+        return if c >= 0 and c < 128 and string.match(string.char(c), class) then 1 else 0
+    end
+end
+return libc
+'''
+
+
 def write_platform(out_root: Path, records: dict[str, Record] | None = None, frontend: ClangFrontend | None = None) -> None:
     p = out_root / "platform"
     p.mkdir(parents=True, exist_ok=True)
@@ -2201,6 +2571,7 @@ return table.freeze({
     audio = require(script.audio),
     wad = require(script.wad),
     system = require(script.system),
+    libc = require(script.libc),
     compat = require(script.compat),
 })
 ''', encoding="utf-8")
@@ -2492,8 +2863,14 @@ function System.sizeof(cType: string): number
     end
     error("sizeof is not registered for C type: " .. cType)
 end
+local literals: {[string]: buffer} = {}
 local function ptrParts(ptr: any): (buffer, number)
     if typeof(ptr) == "buffer" then return ptr, 0 end
+    if type(ptr) == "string" then
+        local b = literals[ptr]
+        if not b then b = buffer.fromstring(ptr .. "\\0"); literals[ptr] = b end
+        return b, 0
+    end
     return ptr.buf, ptr.off
 end
 function System.ptr_compare(a: any, b: any, op: string): boolean
@@ -2626,6 +3003,7 @@ return System
             for name in (tag, "struct " + tag, "union " + tag):
                 size_map.setdefault(name, size)
     size_entries = ", ".join(f"[{luau_string(name)}] = {size}" for name, size in sorted(size_map.items()))
+    (p / "libc.luau").write_text(LIBC_LUAU, encoding="utf-8")
     system_path = p / "system.luau"
     system_text = system_path.read_text(encoding="utf-8")
     system_text = re.sub(r"local sizes = \{[^\n]*\}", "local sizes = {" + size_entries + "}", system_text, count=1)
@@ -2893,6 +3271,7 @@ def main() -> int:
     funcs: set[str] = set()
     defined_functions: set[str] = set()
     parsed_sources: list[Path] = []
+    out_params = OutParams()
     # Metadata pass is per-translation-unit to keep peak memory bounded on SRB2 headers.
     for i, source in enumerate(sources, 1):
         try:
@@ -2908,6 +3287,7 @@ def main() -> int:
                 records.setdefault(record_name, record)
             globals_.update(globs); global_types.update(gtypes); funcs.update(functions)
             parsed_sources.append(source)
+            out_params.collect(ast, source.relative_to(root).as_posix())
             del ast
         except TranslationError as e:
             parse_failures.append({"source": str(source.relative_to(root)), "error": str(e)})
@@ -2943,6 +3323,7 @@ def main() -> int:
         rel = source.relative_to(root)
         out = out_root / rel.with_suffix(".luau")
         out.parent.mkdir(parents=True, exist_ok=True)
+        out_params.rewrite(ast, rel.as_posix())
         unit = CToLuau(root, ast, source, out_root, all_symbols, global_types, funcs, records, args.strict, defined_functions)
         text, errors = unit.generate()
         out.write_text(text, encoding="utf-8")
@@ -2958,6 +3339,7 @@ def main() -> int:
         "sources_translated": len(parsed_sources),
         "source_fragments_excluded": source_fragments_excluded,
         "parse_failures": parse_failures,
+        "out_parameters": {k: out_params.indexes(k) for k in sorted(out_params.candidates) if out_params.indexes(k)},
         "unsupported_count": sum(x["unsupported_nodes"] for x in diagnostics),
         "unsupported_by_kind": {},
         "curl_header_mode": frontend.curl_header_mode,
