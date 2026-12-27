@@ -759,6 +759,10 @@ class CToLuau:
             self.source_text = source.read_text(encoding="utf-8", errors="replace")
         except OSError:
             self.source_text = ""
+        # OffsetOfExpr nodes often refer to the same headers many times. Cache
+        # their source text per file; rereading a large header for every node
+        # made the emission pass effectively quadratic in disk I/O.
+        self._source_text_cache: dict[Path, str] = {source.resolve(): self.source_text}
         self.lines: list[str] = []
         self.indent = 0
         self.errors: list[str] = []
@@ -1136,16 +1140,24 @@ class CToLuau:
             candidate = Path(filename)
             if not candidate.is_absolute():
                 candidate = (self.root / candidate).resolve()
-            try:
-                return candidate.read_text(encoding="utf-8", errors="replace"), offset
-            except OSError:
-                pass
+            else:
+                candidate = candidate.resolve()
+            cached = self._source_text_cache.get(candidate)
+            if cached is None:
+                try:
+                    cached = candidate.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    cached = None
+                if cached is not None:
+                    self._source_text_cache[candidate] = cached
+            if cached is not None:
+                return cached, offset
         return self.source_text, offset
 
     @staticmethod
-    def _macro_arguments_at(source_tail: str, macro_name: str) -> list[str] | None:
-        """Return balanced, top-level arguments for a macro invocation at source_tail."""
-        match = re.match(r"\s*" + re.escape(macro_name) + r"\s*\(", source_tail)
+    def _macro_arguments_at(source_text: str, macro_name: str, start: int = 0) -> list[str] | None:
+        """Return balanced top-level arguments without copying the rest of a source file."""
+        match = re.compile(r"\s*" + re.escape(macro_name) + r"\s*\(").match(source_text, start)
         if not match:
             return None
         open_paren = match.end() - 1
@@ -1153,8 +1165,8 @@ class CToLuau:
         quote: str | None = None
         escaped = False
         close = None
-        for index in range(open_paren, len(source_tail)):
-            char = source_tail[index]
+        for index in range(open_paren, len(source_text)):
+            char = source_text[index]
             if quote:
                 if escaped:
                     escaped = False
@@ -1174,7 +1186,7 @@ class CToLuau:
                     break
         if close is None:
             return None
-        body = source_tail[open_paren + 1:close]
+        body = source_text[open_paren + 1:close]
         args: list[str] = []
         while True:
             split = CToLuau._split_top_level_comma(body)
@@ -1192,6 +1204,7 @@ class CToLuau:
         """Pair Clang OffsetOfExpr nodes emitted from each FIELDFROM invocation."""
         grouped: dict[tuple[str, int], list[dict[str, Any]]] = {}
         invocation_info: dict[tuple[str, int], tuple[str, list[str]]] = {}
+        macro_invocation_re = re.compile(r"\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(")
 
         def visit(node: dict[str, Any]) -> None:
             if node.get("kind") == "OffsetOfExpr" and node.get("id"):
@@ -1199,8 +1212,7 @@ class CToLuau:
                 source_data = self._source_text_for_node(node)
                 if location is not None and source_data is not None:
                     source_text, offset = source_data
-                    tail = source_text[offset:]
-                    macro_match = re.match(r"\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(", tail)
+                    macro_match = macro_invocation_re.match(source_text, offset)
                     if macro_match:
                         macro_name = macro_match.group(1)
                         # Keep this narrow: arbitrary macros can contain offsets in
@@ -1211,7 +1223,7 @@ class CToLuau:
                             key = (filename, source_offset)
                             grouped.setdefault(key, []).append(node)
                             if key not in invocation_info:
-                                args = self._macro_arguments_at(tail, macro_name)
+                                args = self._macro_arguments_at(source_text, macro_name, offset)
                                 if args is not None:
                                     invocation_info[key] = (macro_name, args)
             for child in children(node):
@@ -1264,16 +1276,19 @@ class CToLuau:
         source_text, offset = source_data
         if not source_text:
             return None
-        tail = source_text[offset:]
-        open_paren = tail.find("(")
-        if open_paren < 0 or open_paren > 64:
+        # Only inspect a short prefix to find the opening parenthesis; then
+        # scan the original text by absolute offset instead of copying its tail.
+        prefix = source_text[offset:offset + 65]
+        relative_open = prefix.find("(")
+        if relative_open < 0 or relative_open > 64:
             return None
+        open_paren = offset + relative_open
         depth = 0
         quote: str | None = None
         escaped = False
         close = None
-        for i in range(open_paren, len(tail)):
-            char = tail[i]
+        for i in range(open_paren, len(source_text)):
+            char = source_text[i]
             if quote:
                 if escaped:
                     escaped = False
@@ -1293,7 +1308,7 @@ class CToLuau:
                     break
         if close is None:
             return None
-        split = self._split_top_level_comma(tail[open_paren + 1:close])
+        split = self._split_top_level_comma(source_text[open_paren + 1:close])
         return split
 
     def _c_type_size(self, typ: str) -> int | None:
@@ -3531,19 +3546,30 @@ def main() -> int:
     emit_started = time.perf_counter()
     for i, source in enumerate(parsed_sources, 1):
         file_started = time.perf_counter()
+        rel = source.relative_to(root)
         cache_path = ast_cache_paths[source.resolve()]
+        print(f"[{i}/{len(parsed_sources)}] starting {rel}", file=sys.stderr, flush=True)
+        phase_started = time.perf_counter()
         with cache_path.open("r", encoding="utf-8") as cached_ast:
             ast = json.load(cached_ast)
-        rel = source.relative_to(root)
+        print(f"    AST loaded ({cache_path.stat().st_size / (1024 * 1024):.1f} MiB) in {time.perf_counter() - phase_started:.2f}s", file=sys.stderr, flush=True)
         out = out_root / rel.with_suffix(".luau")
         out.parent.mkdir(parents=True, exist_ok=True)
+        phase_started = time.perf_counter()
         out_params.rewrite(ast, rel.as_posix())
+        print(f"    out-parameter pass in {time.perf_counter() - phase_started:.2f}s", file=sys.stderr, flush=True)
+        phase_started = time.perf_counter()
         unit = CToLuau(root, ast, source, out_root, all_symbols, global_types, funcs, records, args.strict, defined_functions)
+        print(f"    translator indexing in {time.perf_counter() - phase_started:.2f}s", file=sys.stderr, flush=True)
+        phase_started = time.perf_counter()
         text, errors = unit.generate()
+        print(f"    Luau emission in {time.perf_counter() - phase_started:.2f}s ({len(text) / (1024 * 1024):.1f} MiB output)", file=sys.stderr, flush=True)
+        phase_started = time.perf_counter()
         out.write_text(text, encoding="utf-8")
         diagnostics.append({"source": str(source.relative_to(root)), "output": str(out.relative_to(out_root)), "unsupported_nodes": len(errors), "diagnostics": errors})
-        print(f"[{i}/{len(parsed_sources)}] wrote {out.relative_to(out_root)} ({len(errors)} diagnostics) in {time.perf_counter() - file_started:.2f}s", file=sys.stderr)
-        del ast
+        print(f"    output write in {time.perf_counter() - phase_started:.2f}s", file=sys.stderr, flush=True)
+        print(f"[{i}/{len(parsed_sources)}] wrote {out.relative_to(out_root)} ({len(errors)} diagnostics) in {time.perf_counter() - file_started:.2f}s", file=sys.stderr, flush=True)
+        del ast, unit, text
 
     print(f"Emission pass complete in {time.perf_counter() - emit_started:.1f}s; total translation time {time.perf_counter() - metadata_started:.1f}s", file=sys.stderr)
 
@@ -3601,6 +3627,8 @@ def main() -> int:
         else:
             model_path = args.rbxmx_out if args.rbxmx_out.is_absolute() else (root / args.rbxmx_out)
         include_startup_script = not args.no_startup_local_script
+        rbxmx_started = time.perf_counter()
+        print(f"Building Roblox XML model from generated modules under {out_root}...", file=sys.stderr, flush=True)
         model_path, model_modules = write_rbxmx(
             out_root,
             model_path,
@@ -3608,6 +3636,7 @@ def main() -> int:
             args.startup_script_name,
             include_startup_script,
         )
+        print(f"Roblox XML model completed in {time.perf_counter() - rbxmx_started:.1f}s", file=sys.stderr, flush=True)
         report["roblox_model"] = {
             "format": "rbxmx",
             "path": str(model_path),
