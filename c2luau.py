@@ -2997,9 +2997,21 @@ local function fallback(name: string)
         return 0
     end
 end
+local function hasPrefix(value: string, prefix: string): boolean
+    return string.sub(value, 1, #prefix) == prefix
+end
 setmetatable(Compat, {
     __index = function(self, key)
-        if type(key) == "string" and string.match(key, "^(I_|SDL_|SDLNet_|TTF_|Mix_|IMG_)") then
+        -- Luau uses Lua patterns here; unlike regular expressions, patterns
+        -- do not support `|` alternation. Check each supported prefix directly.
+        if type(key) == "string" and (
+            hasPrefix(key, "I_") or
+            hasPrefix(key, "SDL_") or
+            hasPrefix(key, "SDLNet_") or
+            hasPrefix(key, "TTF_") or
+            hasPrefix(key, "Mix_") or
+            hasPrefix(key, "IMG_")
+        ) then
             local value = fallback(key)
             rawset(self, key, value)
             return value
