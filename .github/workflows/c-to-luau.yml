@@ -41,11 +41,11 @@ jobs:
           python3 --version
 
       - name: Run Clang/codegen regression tests
-        run: bash tools/c2luau/smoke-test.sh "$RUNNER_TEMP/c2luau-smoke"
+        run: bash smoke-test.sh "$RUNNER_TEMP/c2luau-smoke"
 
       - name: Transpile the Roblox-targeted SRB2 source set
         run: |
-          python3 tools/c2luau/c2luau.py \
+          python3 c2luau.py \
             --root . \
             --source-dir src \
             --out luau_out \
