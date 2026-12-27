@@ -1557,6 +1557,12 @@ class CToLuau:
             binops = {"+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "&&", "||"}
             if op in binops:
                 if op in {"==", "!=", "<", "<=", ">", ">="} and type_is_byte_pointer(left_type) and type_is_byte_pointer(right_type):
+                    # Null-pointer equality is ordinary Luau nil equality. Do not
+                    # route it through ptr_compare: ptrParts only accepts actual
+                    # buffer-backed pointers and must not receive nil.
+                    if op in {"==", "!="} and (is_null_pointer_value(left) or is_null_pointer_value(right)):
+                        luau_op = "==" if op == "==" else "~="
+                        return self.as_int(node, f"({l} {luau_op} {r})")
                     cmp_name = {"==": "eq", "!=": "ne", "<": "lt", "<=": "le", ">": "gt", ">=": "ge"}[op]
                     return self.as_int(node, f"platform.system.ptr_compare({l}, {r}, {luau_string(cmp_name)})")
                 luau_op = "and" if op == "&&" else "or" if op == "||" else "~=" if op == "!=" else op
