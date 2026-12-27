@@ -117,7 +117,7 @@ def type_is_byte_pointer(t: str) -> bool:
 
 def type_is_byte_array(t: str) -> bool:
     t = t.replace("const ", "").replace("volatile ", "")
-    return bool(re.search(r"\b(UINT8|uint8_t|unsigned char|signed char|char|BYTE|byte)\s*(?:\[[^]]*\])+", t))
+    return bool(re.search(r"\b(UINT8|uint8_t|unsigned char|signed char|char|BYTE|byte)\s*\[[^]]*\]$", t))
 
 
 def byte_array_size(t: str) -> int | None:
@@ -179,6 +179,10 @@ def default_value(t: str) -> str:
     if type_is_byte_array(t0):
         size = byte_array_size(t0)
         return f"buffer.create({size})" if size is not None else "buffer.create(0)"
+    rows = re.match(r"^(.*?)\[(\d+)\](\[\d+\])$", t0)
+    if rows and type_is_byte_array(rows.group(1) + rows.group(3)):
+        inner = default_value(rows.group(1) + rows.group(3))
+        return f"(function() local t = {{}} for i = 1, {rows.group(2)} do t[i] = {inner} end return t end)()"
     if "(*)" in t0 or re.search(r"\(\s*\*", t0):
         return "nil"
     if t0.endswith("*"):
@@ -1672,14 +1676,14 @@ class CToLuau:
                     else:
                         value_node = child
                         fname = field_names[i] if i < len(field_names) else f"_field{i+1}"
-                    entries.append(f"{clean_field(fname)} = {self.expr(value_node)}")
+                    entries.append(f"{clean_field(fname)} = {self.init_value(value_node)}")
                 return "{ " + ", ".join(entries) + " }"
             if rec and rec.union:
                 if kids:
                     field = rec.fields[0][0]
                     return "{ " + clean_name(field) + " = " + self.expr(kids[0]) + " }"
                 return "{}"
-            values = [self.expr(x) for x in kids]
+            values = [self.init_value(x) for x in kids]
             return "{" + ", ".join(values) + "}"
         if k == "CompoundLiteralExpr" and kids:
             return self.expr(kids[0])
@@ -1697,6 +1701,11 @@ class CToLuau:
         text = self.expr(literal)
         size = byte_array_size(typ) or len(c_literal_bytes(literal.get("value", ""))) + 1
         return f"platform.libc.chars({size}, {text})"
+
+    def init_value(self, node: dict[str, Any]) -> str:
+        if node.get("kind") == "StringLiteral" and type_is_byte_array(c_type(node)):
+            return self.char_array(c_type(node), node)
+        return self.expr(node)
 
     def decl_stmt(self, node: dict[str, Any]) -> None:
         for d in children(node):
