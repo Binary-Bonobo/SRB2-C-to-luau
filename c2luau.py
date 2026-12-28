@@ -749,7 +749,7 @@ class OutParams:
             self._values(kid, ids)
 
 
-LIBC = {"strlen", "strcmp", "strncmp", "strcasecmp", "strncasecmp", "stricmp", "strnicmp", "strcpy", "strncpy", "strcat",
+LIBC = {"chdir", "getcwd", "strlen", "strcmp", "strncmp", "strcasecmp", "strncasecmp", "stricmp", "strnicmp", "strcpy", "strncpy", "strcat",
         "strncat", "strlcpy", "strlcat", "strchr", "strrchr", "strstr", "strdup", "strtok", "sprintf", "snprintf", "vsprintf", "sscanf", "fputs", "fflush", "setvbuf", "setlocale",
         "atoi", "toupper", "tolower", "isspace", "isdigit", "isalpha", "isalnum", "isupper", "islower", "isprint", "ispunct"}
 
@@ -2639,6 +2639,9 @@ function libc.strncpy(d, s, n)
 end
 function libc.strcat(d, s) write(d, read(d) .. read(s)); return d end
 function libc.strncat(d, s, n) write(d, read(d) .. string.sub(read(s), 1, n)); return d end
+-- There are no directories in Roblox: the game always runs from ".".
+function libc.chdir(_path) return 0 end
+function libc.getcwd(d, n) write(d, ".", n); return d end
 function libc.strlcpy(d, s, n) local t = read(s); write(d, t, n); return #t end
 function libc.strlcat(d, s, n)
     local head, tail = read(d), read(s)
@@ -3010,6 +3013,12 @@ function Compat.SDL_Delay(milliseconds: number) task.wait(math.max(milliseconds,
 function Compat.SDL_GetError(): string return "SDL is not available in the Roblox runtime" end
 function Compat.SDL_PollEvent(...): number return 0 end
 function Compat.SDL_ShowCursor(...): number return 0 end
+function Compat.I_LocateWad(): string return "." end
+function Compat.I_GetEnv(_name: any) return nil end
+function Compat.I_GetUserName() return nil end
+function Compat.I_ClipboardPaste() return nil end
+function Compat.I_GetJoyName(_index: number): string return "" end
+function Compat.I_GetSysName(): string return "Roblox" end
 local function fallback(name: string)
     return function(...)
         if name == "I_Error" then error("SRB2 platform function I_Error invoked", 2) end
