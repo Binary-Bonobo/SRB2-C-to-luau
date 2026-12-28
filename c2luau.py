@@ -3003,7 +3003,7 @@ local function fallback(name: string)
     return function(...)
         if name == "I_Error" then error("SRB2 platform function I_Error invoked", 2) end
         if string.find(name, "GetError") then return "Platform API not implemented: " .. name end
-        if string.find(name, "IsPlaying") or string.find(name, "SongPaused") then return false end
+        if string.find(name, "IsPlaying") or string.find(name, "SongPaused") then return 0 end
         return 0
     end
 end
@@ -3832,6 +3832,23 @@ def default_for_type(self, t):
 C.default_for_type = default_for_type
 
 
+# C's bool is the number 0 or 1 everywhere, so that arithmetic on it works.
+_default_value, _luau_type = base.default_value, base.luau_type
+
+
+def default_value(t):
+    text = _default_value(t)
+    return "0" if text == "false" else text
+
+
+def luau_type(t, **kwargs):
+    text = _luau_type(t, **kwargs)
+    return "number" if text == "boolean" else text
+
+
+base.default_value, base.luau_type = default_value, luau_type
+
+
 def lvalue(self, node):
     return static_ref(self, node) or _lvalue(self, node)
 
@@ -3928,8 +3945,13 @@ def expr(self, node):
         return f"(function() local t = table.create({n}, 0); {'; '.join(fill)}; return t end)()"
     if k == "BinaryOperator" and op == "*" and info(t):
         return wrap(multiply(self.expr(kids[0]), self.expr(kids[1]), t), t)
+    if k == "CXXBoolLiteralExpr":
+        return "1" if node.get("value") else "0"
     text = _expr(self, node)
     cast = node.get("castKind")
+    if cast and cast.endswith("ToBoolean") and kids:
+        test = "~= nil" if cast == "PointerToBoolean" else "~= 0"
+        return self.as_int(node, f"(({text}) {test})")
     if cast == "IntegralCast" and kids:
         src, dst = info(c_type(kids[0])), info(t)
         fits = src and dst and (src == dst or (src[0] < dst[0] and (dst[1] or not src[1])))
