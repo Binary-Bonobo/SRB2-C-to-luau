@@ -2792,7 +2792,33 @@ end
 -- An in-memory file system. Put game data in libc.files[name] before opening it.
 libc.files = {}
 local function path(name) return (string.gsub(read(name), "^%./", "")) end
-function libc.access(name, _mode) return if libc.files[path(name)] then 0 else -1 end
+
+-- Game data: ReplicatedStorage.SRB2Assets (made by pack_assets.py), decoded piece by piece.
+local CHUNK = 96 * 1024
+local cache, order = {}, {}
+local function asset(key: string): any
+    if not game then return nil end
+    local root = game:GetService("ReplicatedStorage"):WaitForChild("SRB2Assets", 10)
+    return root and root:FindFirstChild(key)
+end
+local function piece(folder: any, index: number): string
+    local key = folder.Name .. ":" .. index
+    local data = cache[key]
+    if not data then
+        local Encoding = game:GetService("EncodingService")
+        local packed = Encoding:Base64Decode(buffer.fromstring(folder[tostring(index)].Value))
+        data = buffer.tostring(Encoding:DecompressBuffer(packed, Enum.CompressionAlgorithm.Zstd))
+        cache[key] = data
+        table.insert(order, key)
+        if #order > 32 then cache[table.remove(order, 1)] = nil end
+    end
+    return data
+end
+local function length(f): number return if f.asset then f.size else #f.data end
+function libc.access(name, _mode)
+    local key = path(name)
+    return if libc.files[key] or asset(key) then 0 else -1
+end
 function libc.remove(name)
     local key = path(name)
     if not libc.files[key] then return -1 end
@@ -2809,12 +2835,18 @@ function libc.fopen(name, mode)
     local key, how = path(name), read(mode)
     local first = string.sub(how, 1, 1)
     if first == "w" then libc.files[key] = "" elseif first == "a" then libc.files[key] = libc.files[key] or "" end
-    if not libc.files[key] then return nil end
+    if not libc.files[key] then
+        local folder = first == "r" and asset(key)
+        if folder then
+            return { name = key, asset = folder, size = tonumber(folder.size.Value), pos = 0, eof = false }
+        end
+        return nil
+    end
     return { name = key, data = libc.files[key], pos = 0, append = first == "a", eof = false }
 end
 function libc.fclose(_f) return 0 end
 function libc.fseek(f, offset, whence)
-    local base = if whence == 1 then f.pos elseif whence == 2 then #f.data else 0
+    local base = if whence == 1 then f.pos elseif whence == 2 then length(f) else 0
     if base + offset < 0 then return -1 end
     f.pos, f.eof = base + offset, false
     return 0
@@ -2823,7 +2855,20 @@ function libc.ftell(f) return f.pos end
 function libc.feof(f) return if f.eof then 1 else 0 end
 function libc.ferror(_f) return 0 end
 local function take(f, count): string
-    local chunk = string.sub(f.data, f.pos + 1, f.pos + count)
+    local chunk
+    if f.asset then
+        local out, pos, stop = {}, f.pos, math.min(f.pos + count, f.size)
+        while pos < stop do
+            local index, start = pos // CHUNK + 1, pos % CHUNK
+            local part = string.sub(piece(f.asset, index), start + 1, start + stop - pos)
+            assert(#part > 0, "damaged asset " .. f.name)
+            table.insert(out, part)
+            pos += #part
+        end
+        chunk = table.concat(out)
+    else
+        chunk = string.sub(f.data, f.pos + 1, f.pos + count)
+    end
     f.pos += #chunk
     if #chunk < count then f.eof = true end
     return chunk
@@ -3631,7 +3676,7 @@ def main() -> int:
     ap.add_argument("--files", nargs="*", help="Specific C files (relative to root)")
     ap.add_argument("--exclude-dir", action="append", default=[], help="Skip a directory name or path when recursively scanning sources")
     ap.add_argument("--clang", default=os.environ.get("CLANG", "clang"))
-    ap.add_argument("--define", action="append", default=["UNIXCOMMON", "LINUX", "LINUX64", "HAVE_ZLIB", "HAVE_PNG", "_LARGEFILE64_SOURCE"], help="Preprocessor definition (repeatable)")
+    ap.add_argument("--define", action="append", default=["UNIXCOMMON", "LINUX", "LINUX64", "HAVE_ZLIB", "HAVE_PNG", "_LARGEFILE64_SOURCE", "NOMD5"], help="Preprocessor definition (repeatable)")
     ap.add_argument("--include", action="append", default=[], help="Additional include directory relative to root")
     ap.add_argument("--clang-arg", action="append", default=[], help="Extra clang argument (repeatable)")
     ap.add_argument("--compile-commands", type=Path, help="CMake compile_commands.json (auto-detected when present)")
