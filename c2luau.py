@@ -3824,9 +3824,28 @@ def number_array(t):
 _default_for_type = C.default_for_type
 
 
+def record_array(self, t):
+    """(element type, length) of a one-dimensional array of structs, else None."""
+    m = re.fullmatch(r"(.+?)\s*\[(\d+)\]", t.strip())
+    if not m or "*" in m.group(1) or "(" in m.group(1):
+        return None
+    name = re.sub(r"\b(const|volatile|struct|union)\b", "", m.group(1)).strip()
+    return (name, int(m.group(2))) if name in self.record_names else None
+
+
+def fill_records(name, n, items):
+    """C zero-fills every element the initializer leaves out."""
+    body = "".join(f"t[{i}] = {v}; " for i, v in items)
+    return (f"(function() local t = table.create({n}); {body}"
+            f"for i = 1, {n} do if t[i] == nil then t[i] = types.new_{name}() end end; return t end)()")
+
+
 def default_for_type(self, t):
     n = number_array(t)
-    return f"table.create({n}, 0)" if n else _default_for_type(self, t)
+    if n:
+        return f"table.create({n}, 0)"
+    r = record_array(self, t)
+    return fill_records(*r, []) if r else _default_for_type(self, t)
 
 
 C.default_for_type = default_for_type
@@ -3943,6 +3962,12 @@ def expr(self, node):
         fill = [f"t[{i}] = {self.expr(x)}" for i, x in enumerate(items, 1)
                 if x.get("kind") != "ImplicitValueInitExpr"]
         return f"(function() local t = table.create({n}, 0); {'; '.join(fill)}; return t end)()"
+    r = record_array(self, t) if k == "InitListExpr" else None
+    if r:
+        # With array_filler, Clang stores the elements there instead of in "inner".
+        items = node.get("array_filler", [])[1:] or kids
+        return fill_records(*r, [(i, self.init_value(x)) for i, x in enumerate(items, 1)
+                                 if x.get("kind") != "ImplicitValueInitExpr"])
     if k == "BinaryOperator" and op == "*" and info(t):
         return wrap(multiply(self.expr(kids[0]), self.expr(kids[1]), t), t)
     if k == "CXXBoolLiteralExpr":
