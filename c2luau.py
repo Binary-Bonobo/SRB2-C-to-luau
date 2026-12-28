@@ -94,14 +94,33 @@ def strip_implicit(node: dict[str, Any]) -> dict[str, Any]:
 
 
 def node_file(node: dict[str, Any]) -> str | None:
-    loc = node.get("loc") or node.get("range", {}).get("begin") or {}
-    for key in ("file",):
-        if isinstance(loc.get(key), str):
-            return loc[key]
-    for sub in ("expansionLoc", "spellingLoc"):
-        v = loc.get(sub, {})
-        if isinstance(v.get("file"), str):
-            return v["file"]
+    """Return the best explicit source filename for a Clang AST declaration.
+
+    Clang can provide a non-empty ``loc`` containing only an offset/line while
+    placing the explicit filename on ``range.begin``.  Using ``loc or
+    range.begin`` skips that filename whenever ``loc`` is truthy but has no
+    file, which can leave the translation-unit file tracker pointing at an
+    included header and silently omit later definitions from the main .c file.
+    """
+    locations: list[dict[str, Any]] = []
+    loc = node.get("loc")
+    if isinstance(loc, dict):
+        locations.append(loc)
+
+    source_range = node.get("range", {})
+    if isinstance(source_range, dict):
+        for endpoint in ("begin", "end"):
+            candidate = source_range.get(endpoint)
+            if isinstance(candidate, dict):
+                locations.append(candidate)
+
+    for location in locations:
+        if isinstance(location.get("file"), str):
+            return location["file"]
+        for sub in ("expansionLoc", "spellingLoc"):
+            nested = location.get(sub, {})
+            if isinstance(nested, dict) and isinstance(nested.get("file"), str):
+                return nested["file"]
     return None
 
 
