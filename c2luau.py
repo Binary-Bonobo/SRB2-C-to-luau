@@ -2589,6 +2589,9 @@ local libc = {}
 local function parts(p: any): (buffer, number)
     if type(p) == "string" then return buffer.fromstring(p .. "\0"), 0 end
     if typeof(p) == "buffer" then return p, 0 end
+    if type(p) ~= "table" then
+        error("C string expected, got " .. typeof(p) .. " " .. tostring(p) .. "\n" .. debug.traceback(), 2)
+    end
     return p.buf, p.off
 end
 local function read(p: any): string
