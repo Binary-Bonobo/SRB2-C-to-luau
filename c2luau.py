@@ -1589,6 +1589,10 @@ class CToLuau:
             return self.error(node, f"unsupported unary operator {op}")
         if k in {"BinaryOperator", "CompoundAssignOperator"} and len(kids) >= 2:
             left, right = kids[0], kids[1]
+            if op in {"&&", "||"}:
+                # Lower each operand once: doing it twice is exponential in chain length.
+                word = "and" if op == "&&" else "or"
+                return self.as_int(node, f"({self.truth(left)} {word} {self.truth(right)})")
             l, r = self.expr(left), self.expr(right)
             if op == ",":
                 effect = self._expression_statement(left)
@@ -1786,6 +1790,10 @@ class CToLuau:
                 if not t and kids:
                     operand = strip_implicit(kids[0]).get("type", {})
                     t = operand.get("desugaredQualType") or operand.get("qualType", "")
+                # Arrays are sized here: the runtime would read an array of pointers as one pointer.
+                size = self._c_type_size(t) if t.rstrip().endswith("]") else None
+                if size is not None:
+                    return str(size)
                 return f"platform.system.sizeof({luau_string(t)})"
             return self.error(node, f"unsupported unary type trait {name}")
         if k == "InitListExpr":
@@ -3504,6 +3512,8 @@ def write_rbxmx(
     return destination, module_count
 
 def main() -> int:
+    import gc
+    gc.disable()  # AST trees hold no cycles; collection passes only slow json loading
     ap = argparse.ArgumentParser(description="Translate SRB2 C translation units to readable Luau using Clang AST.")
     ap.add_argument("--root", type=Path, default=Path.cwd(), help="SRB2 repository root")
     ap.add_argument("--source-dir", type=Path, default=Path("src"), help="Source directory to scan")
