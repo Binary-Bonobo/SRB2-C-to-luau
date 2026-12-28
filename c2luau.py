@@ -907,6 +907,17 @@ class CToLuau:
         return found
 
     def record_allocation(self, node: dict[str, Any], typ: str) -> str | None:
+        # A list of pointers (T **) holds Luau values, so it is a table, not bytes.
+        if re.search(r"\*\s*(const\s*)?\*\s*(const)?$", typ.strip()):
+            name = self.allocator_name(node)
+            if name:
+                call = strip_implicit(node)
+                while call.get("kind") != "CallExpr" and children(call):
+                    call = strip_implicit(children(call)[-1])
+                if call.get("kind") == "CallExpr":
+                    args = [self.expr(x) for x in children(call)[1:]]
+                    helper = "list_realloc" if name == "realloc" else "list_alloc"
+                    return f"platform.system.{helper}({', '.join(args)})"
         base = self.record_base(typ)
         if base and self.allocator_name(node):
             return f"types.new_{base}()"
@@ -1737,6 +1748,8 @@ class CToLuau:
             if name in {"malloc", "calloc", "realloc"}:
                 if name == "calloc" and len(args) >= 2:
                     return f"buffer.create(({args[0]}) * ({args[1]}))"
+                if name == "realloc" and len(args) >= 2:
+                    return f"platform.system.realloc({args[0]}, {args[1]})"
                 return f"buffer.create({args[0] if args else '0'})"
             if name in {"va_start", "__builtin_va_start", "__builtin_c23_va_start"}:
                 # `va_start(ap, last)` binds the caller's packed variadic values
@@ -3303,6 +3316,16 @@ local function ptrParts(ptr: any): (buffer, number)
         return b, 0
     end
     return ptr.buf, ptr.off
+end
+function System.list_alloc(...) return {} end
+function System.list_realloc(list, _size) return list or {} end
+function System.realloc(ptr: any, size: number): buffer
+    local new = buffer.create(size)
+    if ptr then
+        local b, o = ptrParts(ptr)
+        buffer.copy(new, 0, b, o, math.min(size, buffer.len(b) - o))
+    end
+    return new
 end
 function System.ptr_compare(a: any, b: any, op: string): boolean
     local ab, ao = ptrParts(a); local bb, bo = ptrParts(b)
