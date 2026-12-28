@@ -749,7 +749,8 @@ class OutParams:
             self._values(kid, ids)
 
 
-LIBC = {"chdir", "getcwd", "strlen", "strcmp", "strncmp", "strcasecmp", "strncasecmp", "stricmp", "strnicmp", "strcpy", "strncpy", "strcat",
+LIBC = {"fopen", "fclose", "fread", "fwrite", "fseek", "ftell", "fgets", "fgetc", "fputc", "fprintf",
+        "feof", "ferror", "remove", "rename", "access", "strtol", "chdir", "getcwd", "strlen", "strcmp", "strncmp", "strcasecmp", "strncasecmp", "stricmp", "strnicmp", "strcpy", "strncpy", "strcat",
         "strncat", "strlcpy", "strlcat", "strchr", "strrchr", "strstr", "strdup", "strtok", "sprintf", "snprintf", "vsprintf", "sscanf", "fputs", "fflush", "setvbuf", "setlocale",
         "atoi", "toupper", "tolower", "isspace", "isdigit", "isalpha", "isalnum", "isupper", "islower", "isprint", "ispunct"}
 
@@ -2728,7 +2729,7 @@ end
 -- the output console instead of becoming unresolved bare function calls.
 function libc.fputs(s, stream)
     local text = read(s)
-    print(text)
+    if type(stream) == "table" and stream.data then libc.fwrite(text, 1, #text, stream) else print(text) end
     return 0
 end
 function libc.fflush(stream)
@@ -2786,6 +2787,103 @@ for name, class in { isspace = "%s", isdigit = "%d", isalpha = "%a", isalnum = "
     libc[name] = function(c)
         return if c >= 0 and c < 128 and string.match(string.char(c), class) then 1 else 0
     end
+end
+
+-- An in-memory file system. Put game data in libc.files[name] before opening it.
+libc.files = {}
+local function path(name) return (string.gsub(read(name), "^%./", "")) end
+function libc.access(name, _mode) return if libc.files[path(name)] then 0 else -1 end
+function libc.remove(name)
+    local key = path(name)
+    if not libc.files[key] then return -1 end
+    libc.files[key] = nil
+    return 0
+end
+function libc.rename(from, to)
+    local key = path(from)
+    if not libc.files[key] then return -1 end
+    libc.files[path(to)], libc.files[key] = libc.files[key], nil
+    return 0
+end
+function libc.fopen(name, mode)
+    local key, how = path(name), read(mode)
+    local first = string.sub(how, 1, 1)
+    if first == "w" then libc.files[key] = "" elseif first == "a" then libc.files[key] = libc.files[key] or "" end
+    if not libc.files[key] then return nil end
+    return { name = key, data = libc.files[key], pos = 0, append = first == "a", eof = false }
+end
+function libc.fclose(_f) return 0 end
+function libc.fseek(f, offset, whence)
+    local base = if whence == 1 then f.pos elseif whence == 2 then #f.data else 0
+    if base + offset < 0 then return -1 end
+    f.pos, f.eof = base + offset, false
+    return 0
+end
+function libc.ftell(f) return f.pos end
+function libc.feof(f) return if f.eof then 1 else 0 end
+function libc.ferror(_f) return 0 end
+local function take(f, count): string
+    local chunk = string.sub(f.data, f.pos + 1, f.pos + count)
+    f.pos += #chunk
+    if #chunk < count then f.eof = true end
+    return chunk
+end
+function libc.fread(dest, size, count, f)
+    if size == 0 then return 0 end
+    local chunk = take(f, size * count)
+    local b, o = parts(dest)
+    buffer.writestring(b, o, chunk)
+    return #chunk // size
+end
+local function put(f, text: string)
+    if f.append then f.pos = #f.data end
+    local gap = string.rep("\\0", math.max(f.pos - #f.data, 0))
+    f.data = string.sub(f.data, 1, f.pos) .. gap .. text .. string.sub(f.data, f.pos + #text + 1)
+    f.pos += #text
+    libc.files[f.name] = f.data
+end
+function libc.fwrite(src, size, count, f)
+    if type(src) == "string" then put(f, string.sub(src, 1, size * count))
+    else
+        local b, o = parts(src)
+        put(f, buffer.readstring(b, o, size * count))
+    end
+    return count
+end
+function libc.fputc(c, f) put(f, string.char(c % 256)); return c end
+function libc.fgetc(f)
+    local c = take(f, 1)
+    return if c == "" then -1 else string.byte(c)
+end
+function libc.fgets(dest, n, f)
+    local stop = string.find(f.data, "\n", f.pos + 1, true) or #f.data
+    local line = take(f, math.min(stop - f.pos, n - 1))
+    if line == "" then f.eof = true; return nil end
+    write(dest, line, n)
+    return dest
+end
+function libc.fprintf(f, fmt, ...)
+    local text = format(fmt, ...)
+    if type(f) == "table" and f.data then put(f, text) else print(text) end
+    return #text
+end
+function libc.strtol(s, endptr, base)
+    local text = read(s)
+    local start, sign = string.match(text, "^%s*()([-+]?)")
+    local i = start + #sign
+    if (base == 0 or base == 16) and string.match(text, "^0[xX]%x", i) then base, i = 16, i + 2
+    elseif base == 0 then base = if string.sub(text, i, i) == "0" then 8 else 10 end
+    local value, used = 0, 0
+    while i <= #text do
+        local digit = tonumber(string.sub(text, i, i), 36)
+        if not digit or digit >= base then break end
+        value, i, used = value * base + digit, i + 1, i
+    end
+    if endptr then
+        local b, o = parts(s)
+        assign(endptr, { buf = b, off = o + used })
+    end
+    return if sign == "-" then -value else value
 end
 return libc
 '''
