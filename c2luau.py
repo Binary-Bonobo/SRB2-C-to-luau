@@ -93,14 +93,18 @@ def strip_implicit(node: dict[str, Any]) -> dict[str, Any]:
     return node
 
 
-def node_file(node: dict[str, Any]) -> str | None:
-    """Return the best explicit source filename for a Clang AST declaration.
+def node_file(node: dict[str, Any], main_file: Path | None = None) -> str | None:
+    """Resolve a Clang declaration's file, including elided main-file names.
 
-    Clang can provide a non-empty ``loc`` containing only an offset/line while
-    placing the explicit filename on ``range.begin``.  Using ``loc or
-    range.begin`` skips that filename whenever ``loc`` is truthy but has no
-    file, which can leave the translation-unit file tracker pointing at an
-    included header and silently omit later definitions from the main .c file.
+    Clang's JSON AST may omit a repeated ``file`` field for locations in the
+    current translation unit.  A location with an integer byte offset and no
+    ``includedFrom`` provenance is then in the main input file.  Returning the
+    last explicit header filename in that case leaves the caller's sticky
+    ``current_file`` tracker pointing at the header and silently filters out
+    real definitions later in the .c file (notably Z_* in z_zone.c).
+
+    Explicit file names always take precedence over this inference.  Macro
+    expansion/spelling locations are examined before inferring the main file.
     """
     locations: list[dict[str, Any]] = []
     loc = node.get("loc")
@@ -114,6 +118,9 @@ def node_file(node: dict[str, Any]) -> str | None:
             if isinstance(candidate, dict):
                 locations.append(candidate)
 
+    # First search every location for an explicit filename. Do not infer the
+    # main file from an early offset until range endpoints have had a chance
+    # to provide the actual filename.
     for location in locations:
         if isinstance(location.get("file"), str):
             return location["file"]
@@ -121,6 +128,20 @@ def node_file(node: dict[str, Any]) -> str | None:
             nested = location.get(sub, {})
             if isinstance(nested, dict) and isinstance(nested.get("file"), str):
                 return nested["file"]
+
+    if main_file is not None:
+        # `includedFrom` is Clang's indication that an otherwise file-elided
+        # location belongs to an included header.  Without that marker, an
+        # offset-bearing location is in the main translation unit.
+        for location in locations:
+            candidates = [location]
+            for sub in ("expansionLoc", "spellingLoc"):
+                nested = location.get(sub)
+                if isinstance(nested, dict):
+                    candidates.append(nested)
+            for candidate in candidates:
+                if isinstance(candidate.get("offset"), int) and not candidate.get("includedFrom"):
+                    return str(main_file)
     return None
 
 
@@ -771,7 +792,8 @@ class OutParams:
 LIBC = {"fopen", "fclose", "fread", "fwrite", "fseek", "ftell", "fgets", "fgetc", "fputc", "fprintf",
         "feof", "ferror", "remove", "rename", "access", "strtol", "chdir", "getcwd", "strlen", "strcmp", "strncmp", "strcasecmp", "strncasecmp", "stricmp", "strnicmp", "strcpy", "strncpy", "strcat",
         "strncat", "strlcpy", "strlcat", "strchr", "strrchr", "strstr", "strdup", "strtok", "sprintf", "snprintf", "vsprintf", "sscanf", "fputs", "fflush", "setvbuf", "setlocale",
-        "atoi", "toupper", "tolower", "isspace", "isdigit", "isalpha", "isalnum", "isupper", "islower", "isprint", "ispunct"}
+        "atoi", "toupper", "tolower", "isspace", "isdigit", "isalpha", "isalnum", "isupper", "islower", "isprint", "ispunct",
+        "opendir", "readdir", "closedir", "rewinddir", "stat", "lstat", "realpath", "fileno", "fstat", "strerror", "__errno_location", "setbuf"}
 
 
 class CToLuau:
@@ -871,6 +893,32 @@ class CToLuau:
         # Luau allows only 200 locals per chunk; large translation units keep statics in a table.
         return "__s." + clean_name(name) if self.pack_statics else clean_name(name)
 
+    def scalar_pointer_element(self, typ: str) -> str | None:
+        """Return the scalar pointee type for a non-byte C pointer.
+
+        C pointers to numeric scalars are represented by buffers when allocated,
+        or by reference/table wrappers for address-taken Luau values. They must
+        never be emitted as ordinary Luau table indexing without checking the
+        representation first.
+        """
+        raw = re.sub(r"\b(const|volatile|restrict)\b", "", typ).strip()
+        if not raw.endswith("*") or raw.endswith("**") or type_is_byte_pointer(raw):
+            return None
+        base = raw[:-1].strip()
+        if not base or "*" in base or "(" in base or re.search(r"\b(struct|union)\b", base):
+            return None
+        if base == "void" or base.startswith(("struct ", "union ")):
+            return None
+        if base.startswith("enum ") or luau_type(base) == "number" or base in {"float", "double", "bool", "_Bool", "boolean", "boolean_t"}:
+            size = self._c_type_size(base)
+            if size in {1, 2, 4, 8}:
+                return base
+        return None
+
+    def is_scalar_pointer_subscript(self, node: dict[str, Any]) -> bool:
+        kids = children(node)
+        return bool(kids and self.scalar_pointer_element(c_type(kids[0])))
+
     def is_byte_subscript(self, node: dict[str, Any]) -> bool:
         kids = children(node)
         if not kids:
@@ -961,6 +1009,9 @@ class CToLuau:
             if self.is_byte_subscript(node):
                 base = self.expr(kids[0]); idx = self.expr(kids[1])
                 return f"platform.system.ptr_readu8({base}, {idx})"
+            scalar_type = self.scalar_pointer_element(c_type(kids[0]))
+            if scalar_type:
+                return f"platform.system.ptr_read_scalar({self.expr(kids[0])}, {self.expr(kids[1])}, {luau_string(scalar_type)})"
             return f"{self.expr(kids[0])}[({self.expr(kids[1])} + 1)]"
         if k in {"UnaryOperator"} and node.get("opcode") == "*":
             if not kids: return "nil"
@@ -968,6 +1019,9 @@ class CToLuau:
             val = self.expr(kids[0])
             if type_is_byte_pointer(ptype):
                 return f"platform.system.ptr_readu8({val}, 0)"
+            scalar_type = self.scalar_pointer_element(ptype)
+            if scalar_type:
+                return f"platform.system.ptr_read_scalar({val}, 0, {luau_string(scalar_type)})"
             if self.is_record_pointer(ptype) or re.search(r"struct\s+\w+\s*\*", ptype):
                 return val
             return f"platform.system.deref({val})" if ptype.endswith("*") else val
@@ -990,6 +1044,12 @@ class CToLuau:
         m = re.match(r"^platform\.system\.ptr_readu8\((.*)\)$", lv, re.S)
         if m:
             return f"platform.system.ptr_writeu8({m.group(1)}, {rhs})"
+        m = re.match(r"^platform\.system\.ptr_read_scalar\((.*)\)$", lv, re.S)
+        if m:
+            first = self._split_top_level_comma(m.group(1))
+            second = self._split_top_level_comma(first[1]) if first else None
+            if first and second:
+                return f"platform.system.ptr_write_scalar({first[0]}, {second[0]}, {second[1]}, {rhs})"
         return f"{lv} = {rhs}"
 
     @staticmethod
@@ -1372,6 +1432,8 @@ class CToLuau:
             "unsigned long int": 8, "long long": 8, "long long int": 8,
             "unsigned long long": 8, "double": 8, "long double": 16,
             "size_t": 8, "ssize_t": 8, "intptr_t": 8, "uintptr_t": 8,
+            "INT8": 1, "UINT8": 1, "INT16": 2, "UINT16": 2,
+            "INT32": 4, "UINT32": 4, "INT64": 8, "UINT64": 8,
             "void *": 8, "char *": 8,
         }
         if raw in primitives:
@@ -1597,6 +1659,9 @@ class CToLuau:
                 ptype = c_type(kids[0]).replace("const ", "").strip()
                 if type_is_byte_pointer(ptype):
                     return f"platform.system.ptr_readu8({val}, 0)"
+                scalar_type = self.scalar_pointer_element(ptype)
+                if scalar_type:
+                    return f"platform.system.ptr_read_scalar({val}, 0, {luau_string(scalar_type)})"
                 if self.is_record_pointer(ptype) or re.search(r"struct\s+\w+\s*\*", ptype):
                     return val
                 return f"platform.system.deref({val})" if ptype.endswith("*") else val
@@ -1744,6 +1809,9 @@ class CToLuau:
                 return f"(string.byte({luau_bytes(data)}, {idx} + 1) or 0)"
             if self.is_byte_subscript(node):
                 return f"platform.system.ptr_readu8({self.expr(base)}, {self.expr(index)})"
+            scalar_type = self.scalar_pointer_element(c_type(base))
+            if scalar_type:
+                return f"platform.system.ptr_read_scalar({self.expr(base)}, {self.expr(index)}, {luau_string(scalar_type)})"
             return f"{self.expr(base)}[({self.expr(index)} + 1)]"
         if k == "CallExpr" and node.get("c2luauOut"):
             return self._out_call(node, True)
@@ -2378,7 +2446,7 @@ class CToLuau:
         for n in children(self.ast):
             if n.get("kind") not in {"FunctionDecl", "VarDecl"}:
                 continue
-            explicit = node_file(n)
+            explicit = node_file(n, target_abs)
             if explicit:
                 candidate = Path(explicit)
                 if not candidate.is_absolute(): candidate = (self.root / candidate).resolve()
@@ -2469,7 +2537,7 @@ def collect_records_and_symbols(root: Path, asts: list[tuple[Path, dict[str, Any
         current_file: Path | None = source.resolve()
         record_ids: dict[str, Record] = {}
         for n in children(ast):
-            explicit = node_file(n)
+            explicit = node_file(n, source.resolve())
             if explicit:
                 p = Path(explicit)
                 if not p.is_absolute(): p = (root / p).resolve()
@@ -2528,7 +2596,7 @@ def collect_records_and_symbols(root: Path, asts: list[tuple[Path, dict[str, Any
         current_file: Path | None = source.resolve()
         record_ids = record_ids_by_source.get(source.resolve(), {})
         for n in children(ast):
-            explicit = node_file(n)
+            explicit = node_file(n, source.resolve())
             if explicit:
                 p = Path(explicit)
                 if not p.is_absolute(): p = (root / p).resolve()
@@ -2602,7 +2670,11 @@ def write_registry(out_root: Path, names: set[str], types: dict[str, str]) -> No
     for n in sorted(names):
         if n.startswith("__"):
             continue
-        if n in types:
+        if n == "m_randomstate":
+            # This C global is a zero-initialized random-state struct. Its
+            # three-word data array must exist before RandomState_Seed/Get32.
+            lines.append("shared.m_randomstate = { data = {0, 0, 0}, counter = 0 }")
+        elif n in types:
             if types[n].startswith("@enum:"):
                 lines.append(f"shared.{clean_field(n)} = {types[n].split(':', 1)[1]}")
             else:
@@ -2672,7 +2744,7 @@ function libc.strncpy(d, s, n)
 end
 function libc.strcat(d, s) write(d, read(d) .. read(s)); return d end
 function libc.strncat(d, s, n) write(d, read(d) .. string.sub(read(s), 1, n)); return d end
--- There are no directories in Roblox: the game always runs from ".".
+-- Directory operations use the virtual path adapter; chdir is a compatibility no-op.
 function libc.chdir(_path) return 0 end
 function libc.getcwd(d, n) write(d, ".", n); return d end
 function libc.strlcpy(d, s, n) local t = read(s); write(d, t, n); return #t end
@@ -2772,6 +2844,10 @@ end
 function libc.setvbuf(stream, bufferArg, mode, size): number
     return 0
 end
+-- Roblox has no C FILE* streams, so setbuf has the same no-op behavior.
+function libc.setbuf(stream, bufferArg)
+    return nil
+end
 -- Roblox has no process-wide C locale state. Use the portable C locale;
 -- this keeps startup's setlocale(LC_ALL, "") call well-defined.
 function libc.setlocale(category: number, locale: any): string
@@ -2823,7 +2899,21 @@ end
 
 -- An in-memory file system. Put game data in libc.files[name] before opening it.
 libc.files = {}
-local function path(name) return (string.gsub(read(name), "^%./", "")) end
+libc.directories = { [""] = true }
+local function path(name)
+    local raw = string.gsub(read(name), "\\", "/")
+    local pieces = {}
+    for part in string.gmatch(raw, "[^/]+") do
+        if part == "" or part == "." then
+            -- Ignore empty and current-directory components.
+        elseif part == ".." then
+            if #pieces > 0 then table.remove(pieces) end
+        else
+            table.insert(pieces, part)
+        end
+    end
+    return table.concat(pieces, "/")
+end
 
 -- Game data: ReplicatedStorage.SRB2Assets (made by pack_assets.py), decoded piece by piece.
 local CHUNK = 96 * 1024
@@ -2831,7 +2921,16 @@ local cache, order = {}, {}
 local function asset(key: string): any
     if not game then return nil end
     local root = game:GetService("ReplicatedStorage"):WaitForChild("SRB2Assets", 10)
-    return root and root:FindFirstChild(key)
+    if not root then return nil end
+    local direct = root:FindFirstChild(key)
+    if direct and direct:IsA("Folder") and direct:FindFirstChild("size") then return direct end
+    local current: Instance? = root
+    for part in string.gmatch(key, "[^/]+") do
+        current = current and current:FindFirstChild(part) or nil
+        if not current then return nil end
+    end
+    if current and current:IsA("Folder") and current:FindFirstChild("size") then return current end
+    return nil
 end
 local function piece(folder: any, index: number): string
     local key = folder.Name .. ":" .. index
@@ -2849,7 +2948,7 @@ end
 local function length(f): number return if f.asset then f.size else #f.data end
 function libc.access(name, _mode)
     local key = path(name)
-    return if libc.files[key] or asset(key) then 0 else -1
+    return if libc.files[key] ~= nil or libc.directories[key] or asset(key) then 0 else -1
 end
 function libc.remove(name)
     local key = path(name)
@@ -2867,7 +2966,7 @@ function libc.fopen(name, mode)
     local key, how = path(name), read(mode)
     local first = string.sub(how, 1, 1)
     if first == "w" then libc.files[key] = "" elseif first == "a" then libc.files[key] = libc.files[key] or "" end
-    if not libc.files[key] then
+    if libc.files[key] == nil then
         local folder = first == "r" and asset(key)
         if folder then
             return { name = key, asset = folder, size = tonumber(folder.size.Value), pos = 0, eof = false }
@@ -2962,6 +3061,215 @@ function libc.strtol(s, endptr, base)
     end
     return if sign == "-" then -value else value
 end
+-- Roblox virtual filesystem directory and metadata operations.
+-- Directory contents come from ReplicatedStorage.SRB2Assets and libc.files.
+local errnoRef = { value = 0 }
+local function setErrno(value: number)
+    errnoRef.value = value
+end
+function libc.__errno_location() return errnoRef end
+local function pathStartsWith(value: string, prefix: string): boolean
+    return string.sub(value, 1, #prefix) == prefix
+end
+local function isPackedAsset(node: Instance?): boolean
+    return node ~= nil and node:IsA("Folder") and node:FindFirstChild("size") ~= nil
+end
+local function assetsRoot(): Instance?
+    if not game then return nil end
+    local ReplicatedStorage = game:GetService("ReplicatedStorage")
+    return ReplicatedStorage:WaitForChild("SRB2Assets", 10)
+end
+local function nestedNode(root: Instance?, key: string): Instance?
+    if not root then return nil end
+    if key == "" then return root end
+    local direct = root:FindFirstChild(key)
+    if direct then return direct end
+    local current: Instance? = root
+    for part in string.gmatch(key, "[^/]+") do
+        current = current and current:FindFirstChild(part) or nil
+        if not current then return nil end
+    end
+    return current
+end
+local function entryType(node: Instance?, isVirtualDirectory: boolean): number
+    if isVirtualDirectory then return 4 end -- DT_DIR
+    if node and node:IsA("Folder") and not isPackedAsset(node) then return 4 end
+    return 8 -- DT_REG
+end
+local function directoryEntries(key: string): {{ name: string, kind: number }}
+    local found: {[string]: number} = {}
+    local prefix = if key == "" then "" else key .. "/"
+    local function add(name: string, kind: number)
+        if name == "" or name == "." or name == ".." then return end
+        local old = found[name]
+        if old == nil or kind == 4 then found[name] = kind end
+    end
+
+    -- Include an actual nested folder tree, when the asset packer produced one.
+    local root = assetsRoot()
+    local folder = nestedNode(root, key)
+    if folder and not isPackedAsset(folder) then
+        for _, child in ipairs(folder:GetChildren()) do
+            if child.Name ~= "size" and not tonumber(child.Name) then
+                add(child.Name, entryType(child, false))
+            end
+        end
+    end
+
+    -- Also support a flat asset pack whose child names are relative paths.
+    if root then
+        for _, child in ipairs(root:GetChildren()) do
+            local relative = path(child.Name)
+            if pathStartsWith(relative, prefix) and #relative > #prefix then
+                local tail = string.sub(relative, #prefix + 1)
+                local name, remainder = string.match(tail, "^([^/]+)(/.*)?$")
+                if name then
+                    add(name, entryType(child, remainder ~= nil and remainder ~= ""))
+                end
+            end
+        end
+    end
+
+    -- Include explicitly-created virtual directories.
+    for dirname in pairs(libc.directories) do
+        if pathStartsWith(dirname, prefix) and #dirname > #prefix then
+            local tail = string.sub(dirname, #prefix + 1)
+            local name = string.match(tail, "^([^/]+)")
+            if name then add(name, 4) end
+        end
+    end
+
+    -- Include files written into the in-memory overlay.
+    for filename in pairs(libc.files) do
+        local relative = path(filename)
+        if pathStartsWith(relative, prefix) and #relative > #prefix then
+            local tail = string.sub(relative, #prefix + 1)
+            local name, remainder = string.match(tail, "^([^/]+)(/.*)?$")
+            if name then add(name, if remainder and remainder ~= "" then 4 else 8) end
+        end
+    end
+
+    local names = {}
+    for name in pairs(found) do table.insert(names, name) end
+    table.sort(names, function(a, b) return string.lower(a) < string.lower(b) end)
+    local result = table.create(#names)
+    for _, name in ipairs(names) do
+        table.insert(result, { name = name, kind = found[name] })
+    end
+    return result
+end
+local function isDirectory(key: string): boolean
+    if key == "" or libc.directories[key] then return true end
+    local node = nestedNode(assetsRoot(), key)
+    if node and node:IsA("Folder") and not isPackedAsset(node) then return true end
+    return #directoryEntries(key) > 0
+end
+local function fileSize(key: string): number
+    local memory = libc.files[key]
+    if memory ~= nil then return #memory end
+    local node = asset(key)
+    return if node then (tonumber(node.size.Value) or 0) else 0
+end
+local function exists(key: string): (boolean, boolean)
+    if libc.files[key] ~= nil or asset(key) ~= nil then return true, false end
+    if isDirectory(key) then return true, true end
+    return false, false
+end
+
+-- SRB2's I_mkdir creates the .srb2/addons tree. Roblox has no client disk
+-- filesystem, so track directories in the virtual overlay and create parents.
+function libc.mkdir(name, _mode)
+    local key = path(name)
+    if key == "" then setErrno(17); return -1 end -- EEXIST
+    local current = ""
+    for part in string.gmatch(key, "[^/]+") do
+        current = if current == "" then part else current .. "/" .. part
+        if libc.files[current] ~= nil or asset(current) ~= nil then
+            setErrno(20); return -1 -- ENOTDIR
+        end
+        libc.directories[current] = true
+    end
+    setErrno(0)
+    return 0
+end
+function libc.rmdir(name)
+    local key = path(name)
+    if key == "" then setErrno(22); return -1 end
+    if not isDirectory(key) then setErrno(2); return -1 end
+    if #directoryEntries(key) > 0 then setErrno(39); return -1 end -- ENOTEMPTY
+    libc.directories[key] = nil
+    setErrno(0)
+    return 0
+end
+
+function libc.opendir(name)
+    local key = path(name)
+    if not isDirectory(key) then setErrno(20); return nil end -- ENOTDIR
+    setErrno(0)
+    return { path = key, entries = directoryEntries(key), index = 0, closed = false }
+end
+function libc.readdir(handle)
+    if type(handle) ~= "table" or handle.closed then setErrno(9); return nil end
+    handle.index += 1
+    local entry = handle.entries[handle.index]
+    if not entry then return nil end
+    return { d_name = entry.name, d_type = entry.kind }
+end
+function libc.rewinddir(handle)
+    if type(handle) ~= "table" or handle.closed then setErrno(9); return -1 end
+    handle.index = 0
+    return 0
+end
+function libc.closedir(handle)
+    if type(handle) ~= "table" or handle.closed then setErrno(9); return -1 end
+    handle.closed = true
+    return 0
+end
+local function fillStat(key: string, out: any, isDir: boolean, size: number): number
+    if out == nil then return 0 end
+    local target = if type(out) == "table" and out.value ~= nil then out.value else out
+    if type(target) ~= "table" then setErrno(22); return -1 end
+    target.st_mode = if isDir then 0x4000 else 0x8000
+    target.st_size = size
+    target.st_dev = 1
+    local inode = 5381
+    for i = 1, #key do inode = (inode * 33 + string.byte(key, i)) % 2147483647 end
+    target.st_ino = inode
+    target.st_nlink = 1
+    target.st_uid = 0
+    target.st_gid = 0
+    return 0
+end
+function libc.stat(name, out)
+    local key = path(name)
+    local present, isDir = exists(key)
+    if not present then setErrno(2); return -1 end -- ENOENT
+    setErrno(0)
+    return fillStat(key, out, isDir, if isDir then 0 else fileSize(key))
+end
+function libc.lstat(name, out) return libc.stat(name, out) end
+function libc.realpath(name, _resolved)
+    local key = path(name)
+    local present = exists(key)
+    if not present then setErrno(2); return nil end
+    setErrno(0)
+    return if key == "" then "." else key
+end
+function libc.fileno(file) return file end
+function libc.fstat(file, out)
+    if type(file) ~= "table" or file.name == nil then setErrno(9); return -1 end
+    setErrno(0)
+    return fillStat(path(file.name), out, false, length(file))
+end
+function libc.strerror(code: number): string
+    local messages = {
+        [0] = "No error", [2] = "No such file or directory", [9] = "Bad file descriptor",
+        [13] = "Permission denied", [20] = "Not a directory", [22] = "Invalid argument",
+        [34] = "Numerical result out of range",
+    }
+    return messages[code] or ("System error " .. tostring(code))
+end
+
 return libc
 '''
 
@@ -3112,6 +3420,7 @@ return Video
 -- These functions prevent missing-module/function imports; they are not an SDL implementation.
 local RunService = game:GetService("RunService")
 local Compat = {}
+local libc = require(script.Parent.libc)
 local videoAdapter: any = nil
 function Compat.bindVideo(adapter: any)
     videoAdapter = adapter
@@ -3189,7 +3498,13 @@ function Compat.SDL_GetError(): string return "SDL is not available in the Roblo
 function Compat.SDL_PollEvent(...): number return 0 end
 function Compat.SDL_ShowCursor(...): number return 0 end
 function Compat.I_LocateWad(): string return "." end
-function Compat.I_GetEnv(_name: any) return nil end
+-- SRB2's HOME is a virtual path, not a Roblox host filesystem location.
+function Compat.I_GetEnv(name: any)
+    if name == "HOME" then return "/SRB2Home" end
+    return nil
+end
+function Compat.I_mkdir(name: any, mode: number?) return libc.mkdir(name, mode) end
+function Compat.I_rmdir(name: any) return libc.rmdir(name) end
 function Compat.I_GetUserName() return nil end
 function Compat.I_ClipboardPaste() return nil end
 function Compat.I_GetJoyName(_index: number): string return "" end
@@ -3388,6 +3703,91 @@ function System.ptr_writeu8(ptr: any, offset: number, value: number)
     local b, o = ptrParts(ptr)
     buffer.writeu8(b, o + offset, value)
 end
+local function scalarIsUnsigned(cType: string): boolean
+    local t = string.gsub(cType, "^const%s+", "")
+    return string.find(t, "unsigned", 1, true) ~= nil
+        or string.match(t, "^uint%d+_t$") ~= nil
+        or string.match(t, "^UINT%d+$") ~= nil
+        or t == "_Bool" or t == "bool"
+end
+function System.ptr_read_scalar(ptr: any, index: number, cType: string): number
+    if type(ptr) == "table" and ptr.__c2luau_ref then
+        assert(index == 0, "offset read through scalar reference is unsupported")
+        return ptr.get()
+    end
+    if type(ptr) == "table" and ptr.__c2luau_array then
+        local value = ptr.__c2luau_array[ptr.__c2luau_index + index + 1]
+        return value or 0
+    end
+    if type(ptr) == "table" and ptr.buf == nil and typeof(ptr) ~= "buffer" then
+        local value = ptr[index + 1]
+        return value or 0
+    end
+    local b, o = ptrParts(ptr)
+    local size = System.sizeof(cType)
+    local at = o + index * size
+    local unsigned = scalarIsUnsigned(cType)
+    if cType == "float" then return buffer.readf32(b, at) end
+    if cType == "double" then return buffer.readf64(b, at) end
+    if size == 1 then return if unsigned then buffer.readu8(b, at) else buffer.readi8(b, at) end
+    if size == 2 then return if unsigned then buffer.readu16(b, at) else buffer.readi16(b, at) end
+    if size == 4 then return if unsigned then buffer.readu32(b, at) else buffer.readi32(b, at) end
+    if size == 8 then
+        local low = buffer.readu32(b, at)
+        local high = buffer.readu32(b, at + 4)
+        if not unsigned and high >= 2147483648 then high -= 4294967296 end
+        return high * 4294967296 + low
+    end
+    error("unsupported scalar pointer width for " .. cType)
+end
+function System.ptr_write_scalar(ptr: any, index: number, cType: string, value: number)
+    if type(ptr) == "table" and ptr.__c2luau_ref then
+        assert(index == 0, "offset write through scalar reference is unsupported")
+        ptr.set(value)
+        return value
+    end
+    if type(ptr) == "table" and ptr.__c2luau_array then
+        ptr.__c2luau_array[ptr.__c2luau_index + index + 1] = value
+        return value
+    end
+    if type(ptr) == "table" and ptr.buf == nil and typeof(ptr) ~= "buffer" then
+        ptr[index + 1] = value
+        return value
+    end
+    local b, o = ptrParts(ptr)
+    local size = System.sizeof(cType)
+    local at = o + index * size
+    local unsigned = scalarIsUnsigned(cType)
+    if cType == "float" then buffer.writef32(b, at, value); return value end
+    if cType == "double" then buffer.writef64(b, at, value); return value end
+    if size == 1 then
+        if unsigned then buffer.writeu8(b, at, value) else buffer.writei8(b, at, value) end
+    elseif size == 2 then
+        if unsigned then buffer.writeu16(b, at, value) else buffer.writei16(b, at, value) end
+    elseif size == 4 then
+        if unsigned then buffer.writeu32(b, at, value) else buffer.writei32(b, at, value) end
+    elseif size == 8 then
+        -- Luau numbers exactly represent ordinary engine offsets/counters; split
+        -- the 64-bit C integer into little-endian 32-bit words.
+        local high = math.floor(value / 4294967296)
+        local low = value - high * 4294967296
+        buffer.writeu32(b, at, low % 4294967296)
+        buffer.writeu32(b, at + 4, high % 4294967296)
+    else
+        error("unsupported scalar pointer width for " .. cType)
+    end
+    return value
+end
+function System.ptr_element(ptr: any, index: number, cType: string): any
+    if typeof(ptr) == "buffer" or (type(ptr) == "table" and ptr.buf ~= nil) or type(ptr) == "string" then
+        local b, o = ptrParts(ptr)
+        return { buf = b, off = o + index * System.sizeof(cType) }
+    end
+    if type(ptr) == "table" and ptr.__c2luau_array then
+        return { __c2luau_array = ptr.__c2luau_array, __c2luau_index = ptr.__c2luau_index + index }
+    end
+    return { __c2luau_array = ptr, __c2luau_index = index }
+end
 function System.deref(ptr: any): any
     if typeof(ptr) == "table" and ptr.__c2luau_ref then return ptr.get() end
     return ptr.value
@@ -3483,7 +3883,10 @@ return System
             size_map[f"@{file}:{line}"] = size
     for bits in (8, 16, 32, 64):
         size_map[f"int{bits}_t"] = size_map[f"uint{bits}_t"] = bits // 8
-    size_map.update({"bool": 1, "_Bool": 1, "signed char": 1, "pthread_mutex_t": 40, "pthread_cond_t": 48})
+    size_map.update({"bool": 1, "_Bool": 1, "signed char": 1,
+                     "INT8": 1, "UINT8": 1, "INT16": 2, "UINT16": 2,
+                     "INT32": 4, "UINT32": 4, "INT64": 8, "UINT64": 8,
+                     "pthread_mutex_t": 40, "pthread_cond_t": 48})
     if frontend:
         for tag, size in frontend.record_sizes_by_tag.items():
             for name in (tag, "struct " + tag, "union " + tag):
@@ -3901,11 +4304,23 @@ def main() -> int:
             unsupported_by_kind[kind] = unsupported_by_kind.get(kind, 0) + 1
     report["unsupported_by_kind"] = dict(sorted(unsupported_by_kind.items(), key=lambda item: (-item[1], item[0])))
 
-    # Deterministic entry point: requiring it loads every emitted translation unit before returning globals.
+    # Deterministic entry point: require every emitted translation unit before returning globals.
+    # m_menu.c builds static menu-item tables at module load and stores pointers to
+    # cv_cam_savedist/cv_cam_saveheight. Those arrays are defined with initializers
+    # in p_user.c, so p_user must run before m_menu (C would initialize both before main).
+    init_sources = list(parsed_sources)
+    menu_source = next((p for p in init_sources if p.stem == "m_menu"), None)
+    user_source = next((p for p in init_sources if p.stem == "p_user"), None)
+    if menu_source is not None and user_source is not None:
+        init_sources.remove(menu_source)
+        init_sources.insert(init_sources.index(user_source) + 1, menu_source)
+
     init_lines = ["--!optimize 2", "-- Generated SRB2 module bootstrap.", "local shared = require(script.Parent.shared_registry)"]
-    for source in parsed_sources:
+    for source in init_sources:
         parts = list(source.relative_to(root).with_suffix("").parts)
         ref = "script.Parent" + "".join("." + clean_name(part) if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", part) else "[" + luau_string(part) + "]" for part in parts)
+        if source.stem == "m_menu":
+            init_lines.append("-- m_menu captures camera cvar arrays initialized by p_user; keep this after p_user.")
         init_lines.append("require(" + ref + ")")
     init_lines.append("local platform = require(script.Parent.platform)")
     init_lines.append("platform.video.attachScreens(shared)")
@@ -4479,6 +4894,15 @@ def write_platform(out_root, *args, **kwargs):
                       path.read_text(encoding="utf-8"), count=1, flags=re.S)
     if n != 1:
         raise base.TranslationError("could not patch System.fixedDiv")
+    # Address-taken scalar locals are represented as { value = scalar }.
+    # C pointers to those locals must dereference .value at element zero.
+    read_old = """    if type(ptr) == \"table\" and ptr.__c2luau_ref then\n        assert(index == 0, \"offset read through scalar reference is unsupported\")\n        return ptr.get()\n    end\n"""
+    read_new = read_old + """    if type(ptr) == \"table\" and ptr.value ~= nil then\n        assert(index == 0, \"offset read through boxed scalar is unsupported\")\n        return ptr.value\n    end\n"""
+    write_old = """    if type(ptr) == \"table\" and ptr.__c2luau_ref then\n        assert(index == 0, \"offset write through scalar reference is unsupported\")\n        ptr.set(value)\n        return value\n    end\n"""
+    write_new = write_old + """    if type(ptr) == \"table\" and ptr.value ~= nil then\n        assert(index == 0, \"offset write through boxed scalar is unsupported\")\n        ptr.value = value\n        return value\n    end\n"""
+    if read_old not in text or write_old not in text:
+        raise base.TranslationError("could not patch scalar pointer boxed-local handling")
+    text = text.replace(read_old, read_new, 1).replace(write_old, write_new, 1)
     path.write_text(text, encoding="utf-8")
 
 
