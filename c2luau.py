@@ -3550,9 +3550,131 @@ setmetatable(Compat, {
 return Compat
 ''', encoding="utf-8")
     (p / "input.luau").write_text('''--!optimize 2
--- ROBLOX ADAPTER: map UserInputService/InputObject to SRB2 key/event values.
+-- ROBLOX ADAPTER: map Roblox input into SRB2's D_PostEvent queue.
 local UserInputService = game:GetService("UserInputService")
 local Input = {}
+local connections: { RBXScriptConnection } = {}
+local pressed: { [number]: boolean } = {}
+
+local function symbol(shared: any, name: string, fallback: number): number
+    local value = shared[name]
+    return if type(value) == "number" then value else fallback
+end
+
+local function keyCodeValue(shared: any, keyCode: Enum.KeyCode): number?
+    local name = keyCode.Name
+    if #name == 1 then
+        local lower = string.lower(name)
+        if string.match(lower, "^[a-z0-9]$") then
+            return string.byte(lower)
+        end
+    end
+    local direct = {
+        Space = { "KEY_SPACE", 32 },
+        Return = { "KEY_ENTER", 13 },
+        Enter = { "KEY_ENTER", 13 },
+        Escape = { "KEY_ESCAPE", 27 },
+        Tab = { "KEY_TAB", 9 },
+        Backspace = { "KEY_BACKSPACE", 127 },
+        Left = { "KEY_LEFTARROW", 0xAC },
+        Up = { "KEY_UPARROW", 0xAD },
+        Right = { "KEY_RIGHTARROW", 0xAE },
+        Down = { "KEY_DOWNARROW", 0xAF },
+        LeftShift = { "KEY_RSHIFT", 0xB6 },
+        RightShift = { "KEY_RSHIFT", 0xB6 },
+        LeftControl = { "KEY_RCTRL", 0x9D },
+        RightControl = { "KEY_RCTRL", 0x9D },
+        LeftAlt = { "KEY_RALT", 0xB8 },
+        RightAlt = { "KEY_RALT", 0xB8 },
+        Equals = { "KEY_EQUALS", 0x3D },
+        Minus = { "KEY_MINUS", 0x2D },
+        F1 = { "KEY_F1", 0xBB }, F2 = { "KEY_F2", 0xBC },
+        F3 = { "KEY_F3", 0xBD }, F4 = { "KEY_F4", 0xBE },
+        F5 = { "KEY_F5", 0xBF }, F6 = { "KEY_F6", 0xC0 },
+        F7 = { "KEY_F7", 0xC1 }, F8 = { "KEY_F8", 0xC2 },
+        F9 = { "KEY_F9", 0xC3 }, F10 = { "KEY_F10", 0xC4 },
+        F11 = { "KEY_F11", 0xD7 }, F12 = { "KEY_F12", 0xD8 },
+    }
+    local entry = direct[name]
+    if entry then return symbol(shared, entry[1], entry[2]) end
+    local digits = { One = "1", Two = "2", Three = "3", Four = "4", Five = "5", Six = "6", Seven = "7", Eight = "8", Nine = "9", Zero = "0" }
+    if digits[name] then return string.byte(digits[name]) end
+    return nil
+end
+
+local function disconnectAll()
+    for _, connection in ipairs(connections) do
+        connection:Disconnect()
+    end
+    table.clear(connections)
+end
+
+function Input.bind(shared: any)
+    disconnectAll()
+    table.clear(pressed)
+    local postEvent = shared.D_PostEvent
+    if type(postEvent) ~= "function" then
+        warn("[SRB2] D_PostEvent is unavailable; keyboard input cannot be forwarded")
+        return
+    end
+
+    local keyDownType = symbol(shared, "ev_keydown", 0)
+    local keyUpType = symbol(shared, "ev_keyup", 1)
+    local function postKey(key: number, isDown: boolean)
+        if isDown then
+            if pressed[key] then return end
+            pressed[key] = true
+        else
+            if not pressed[key] then return end
+            pressed[key] = nil
+        end
+        -- `key` is used by current SRB2 event_t; data1 is also populated for
+        -- source revisions that still use the older Doom-compatible field.
+        postEvent({
+            type = if isDown then keyDownType else keyUpType,
+            key = key,
+            repeated = false,
+            data1 = key,
+            data2 = 0,
+            data3 = 0,
+        })
+    end
+
+    local mouseKeyBase = shared.KEY_MOUSE1
+    table.insert(connections, UserInputService.InputBegan:Connect(function(input, gameProcessed)
+        if gameProcessed then return end
+        if input.UserInputType == Enum.UserInputType.Keyboard then
+            local key = keyCodeValue(shared, input.KeyCode)
+            if key then postKey(key, true) end
+        elseif type(mouseKeyBase) == "number" and input.UserInputType == Enum.UserInputType.MouseButton1 then
+            postKey(mouseKeyBase, true)
+        elseif type(mouseKeyBase) == "number" and input.UserInputType == Enum.UserInputType.MouseButton2 then
+            postKey(mouseKeyBase + 1, true)
+        elseif type(mouseKeyBase) == "number" and input.UserInputType == Enum.UserInputType.MouseButton3 then
+            postKey(mouseKeyBase + 2, true)
+        end
+    end))
+
+    table.insert(connections, UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.Keyboard then
+            local key = keyCodeValue(shared, input.KeyCode)
+            if key then postKey(key, false) end
+        elseif type(mouseKeyBase) == "number" and input.UserInputType == Enum.UserInputType.MouseButton1 then
+            postKey(mouseKeyBase, false)
+        elseif type(mouseKeyBase) == "number" and input.UserInputType == Enum.UserInputType.MouseButton2 then
+            postKey(mouseKeyBase + 1, false)
+        elseif type(mouseKeyBase) == "number" and input.UserInputType == Enum.UserInputType.MouseButton3 then
+            postKey(mouseKeyBase + 2, false)
+        end
+    end))
+
+    table.insert(connections, UserInputService.WindowFocusReleased:Connect(function()
+        for key in pairs(pressed) do
+            postKey(key, false)
+        end
+    end))
+end
+
 function Input.isKeyDown(keyCode: Enum.KeyCode): boolean
     return UserInputService:IsKeyDown(keyCode)
 end
