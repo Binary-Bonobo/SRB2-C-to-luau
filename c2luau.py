@@ -220,7 +220,7 @@ def luau_type(t: str, *, is_union: bool = False) -> str:
         return "number"
     if t in {"bool", "_Bool"}:
         return "boolean"
-    if t in {"char", "signed char", "unsigned char", "short", "unsigned short", "int", "unsigned int", "long", "unsigned long", "long long", "unsigned long long", "size_t", "ssize_t", "fixed_t", "ufixed_t", "angle_t", "tic_t", "INT8", "UINT8", "INT16", "UINT16", "INT32", "UINT32", "INT64", "UINT64", "boolean", "boolean_t"}:
+    if t in {"char", "signed char", "unsigned char", "short", "unsigned short", "int", "unsigned int", "long", "unsigned long", "long long", "unsigned long long", "size_t", "ssize_t", "intptr_t", "uintptr_t", "int8_t", "uint8_t", "int16_t", "uint16_t", "int32_t", "uint32_t", "int64_t", "uint64_t", "fixed_t", "ufixed_t", "angle_t", "tic_t", "INT8", "UINT8", "INT16", "UINT16", "INT32", "UINT32", "INT64", "UINT64", "boolean", "boolean_t"}:
         return "number"
     # C function typedefs and named structs become Luau table/function types.
     return clean_name(t.split(" ")[-1]) if t else "any"
@@ -1432,6 +1432,13 @@ class CToLuau:
             "unsigned long int": 8, "long long": 8, "long long int": 8,
             "unsigned long long": 8, "double": 8, "long double": 16,
             "size_t": 8, "ssize_t": 8, "intptr_t": 8, "uintptr_t": 8,
+            # Fixed-width C integer typedefs must remain numeric and retain their
+            # element width when used through pointers (e.g. RandomState_Seed's
+            # uint32_t * seeds parameter).
+            "int8_t": 1, "uint8_t": 1, "int16_t": 2, "uint16_t": 2,
+            "int32_t": 4, "uint32_t": 4, "int64_t": 8, "uint64_t": 8,
+            "fixed_t": 4, "ufixed_t": 4, "angle_t": 4, "tic_t": 4,
+            "boolean_t": 1,
             "INT8": 1, "UINT8": 1, "INT16": 2, "UINT16": 2,
             "INT32": 4, "UINT32": 4, "INT64": 8, "UINT64": 8,
             "void *": 8, "char *": 8,
