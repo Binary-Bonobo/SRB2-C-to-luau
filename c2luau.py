@@ -3786,7 +3786,20 @@ local function ptrParts(ptr: any): (buffer, number)
         if not b then b = buffer.fromstring(ptr .. "\\0"); literals[ptr] = b end
         return b, 0
     end
-    return ptr.buf, ptr.off
+    if type(ptr) == "table" and typeof(ptr.buf) == "buffer" then
+        local offset = if type(ptr.off) == "number" then ptr.off else 0
+        return ptr.buf, offset
+    end
+    error("expected a buffer-backed C pointer; got " .. typeof(ptr))
+end
+local function tablePointerParts(ptr: any)
+    if type(ptr) ~= "table" or ptr.__c2luau_ref then return nil, nil end
+    if type(ptr.__c2luau_array) == "table" then
+        local index = if type(ptr.__c2luau_index) == "number" then ptr.__c2luau_index else 0
+        return ptr.__c2luau_array, index
+    end
+    if ptr.buf == nil and ptr.value == nil then return ptr, 0 end
+    return nil, nil
 end
 function System.list_alloc(...) return {} end
 function System.list_realloc(list, _size) return list or {} end
@@ -3799,11 +3812,22 @@ function System.realloc(ptr: any, size: number): buffer
     return new
 end
 function System.ptr_compare(a: any, b: any, op: string): boolean
-    local ab, ao = ptrParts(a); local bb, bo = ptrParts(b)
-    if ab ~= bb then
-        if op == "eq" then return false end
-        if op == "ne" then return true end
-        error("relational comparison of unrelated C pointers")
+    local aa, ao = tablePointerParts(a)
+    local ba, bo = tablePointerParts(b)
+    if aa ~= nil or ba ~= nil then
+        if aa ~= ba then
+            if op == "eq" then return false end
+            if op == "ne" then return true end
+            error("relational comparison of unrelated C pointers")
+        end
+    else
+        local ab, aoff = ptrParts(a); local bb, boff = ptrParts(b)
+        if ab ~= bb then
+            if op == "eq" then return false end
+            if op == "ne" then return true end
+            error("relational comparison of unrelated C pointers")
+        end
+        ao, bo = aoff, boff
     end
     if op == "eq" then return ao == bo end
     if op == "ne" then return ao ~= bo end
@@ -3814,10 +3838,26 @@ function System.ptr_compare(a: any, b: any, op: string): boolean
     error("unknown pointer comparison operator: " .. op)
 end
 function System.ptr_add(ptr: any, offset: number): any
+    local array, index = tablePointerParts(ptr)
+    if array ~= nil then
+        return { __c2luau_array = array, __c2luau_index = index + offset }
+    end
+    if type(ptr) == "table" and ptr.__c2luau_ref then
+        assert(offset == 0, "pointer arithmetic beyond a scalar reference is unsupported")
+        return ptr
+    end
     local b, o = ptrParts(ptr)
     return { buf = b, off = o + offset }
 end
 function System.ptr_diff(a: any, b: any): number
+    local aa, ai = tablePointerParts(a)
+    local ba, bi = tablePointerParts(b)
+    if aa ~= nil or ba ~= nil then
+        if aa == nil or ba == nil or aa ~= ba then
+            error("C pointer subtraction across different array storage")
+        end
+        return ai - bi
+    end
     local ab, ao = ptrParts(a); local bb, bo = ptrParts(b)
     if ab ~= bb then error("C pointer subtraction across different buffers") end
     return ao - bo
@@ -3833,10 +3873,20 @@ function System.record_ptr_diff(pointer: any, array: any): number
     error("record pointer subtraction requires a pointer into the same C array")
 end
 function System.ptr_readu8(ptr: any, offset: number): number
+    local array, index = tablePointerParts(ptr)
+    if array ~= nil then
+        local value = array[index + offset + 1]
+        return if type(value) == "number" then bit32.band(value, 255) else 0
+    end
     local b, o = ptrParts(ptr)
     return buffer.readu8(b, o + offset)
 end
 function System.ptr_writeu8(ptr: any, offset: number, value: number)
+    local array, index = tablePointerParts(ptr)
+    if array ~= nil then
+        array[index + offset + 1] = bit32.band(value, 255)
+        return
+    end
     local b, o = ptrParts(ptr)
     buffer.writeu8(b, o + offset, value)
 end
