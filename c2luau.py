@@ -1644,6 +1644,14 @@ class CToLuau:
                 if target.get("kind") == "ArraySubscriptExpr" and self.is_byte_subscript(target):
                     base, index = children(target)[:2]
                     return f"platform.system.ptr_add({self.expr(base)}, {self.expr(index)})"
+                if target.get("kind") == "ArraySubscriptExpr" and self.is_scalar_pointer_subscript(target):
+                    # `&ptr[i]` must be a real byte-addressed pointer, not a
+                    # get/set proxy around ptr_read_scalar(...). Runtime APIs
+                    # such as memmove expect the buffer pointer representation.
+                    base, index = children(target)[:2]
+                    scalar_type = self.scalar_pointer_element(c_type(base))
+                    byte_offset = f"({self.expr(index)} * platform.system.sizeof({luau_string(scalar_type)}))"
+                    return f"platform.system.ptr_add({self.expr(base)}, {byte_offset})"
                 target_type = c_type(target)
                 # Aggregate objects are native Luau tables; a C pointer is their table identity.
                 if self.is_record_type(target_type):
@@ -1653,7 +1661,7 @@ class CToLuau:
                 if "[" in target_type:
                     return val
                 if target.get("kind") in {"DeclRefExpr", "MemberExpr", "ArraySubscriptExpr"} or lv != val:
-                    return "{ __c2luau_ref = true, get = function() return " + lv + " end, set = function(v) " + lv + " = v end }"
+                    return "{ __c2luau_ref = true, get = function() return " + lv + " end, set = function(v) " + self.store(lv, "v") + " end }"
                 return "{ value = " + val + " }"
             if op == "*":
                 ptype = c_type(kids[0]).replace("const ", "").strip()
