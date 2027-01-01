@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Clang-AST based C -> Luau translator for the SRB2 codebase (startup guard fix v7).
+"""Clang-AST based C -> Luau translator for the SRB2 codebase (C null-pointer semantics and startup traceback v8).
 
 This is deliberately an AST frontend: the C preprocessor, header search,
 conditional compilation, typedef resolution, and expression parsing are done
@@ -2512,18 +2512,6 @@ class CToLuau:
         else:
             self.emit(f"{target} = function({', '.join(args)})")
         with self.block():
-            # During D_SRB2Main, the first M_NewGameDataStruct() call invokes
-            # M_ClearSecrets(), which refreshes skin availability before the
-            # caller assigns the returned object to shared.clientGamedata.
-            # R_GetSkinAvailabilities() reads clientGamedata.unlocked, so emit
-            # a harmless zero result until that global is initialized. Without
-            # this guard, ptr_read_scalar(nil, ...) reaches ptrParts(nil) and
-            # aborts engine startup with "expected a buffer-backed C pointer".
-            if self.source.name == "r_skins.c" and name == "R_GetSkinAvailabilities":
-                self.emit("if shared.clientGamedata == nil or shared.clientGamedata.unlocked == nil then")
-                with self.block():
-                    self.emit("do return 0 end")
-                self.emit("end")
             if self.goto_enabled:
                 self.emit("local __goto_label = nil")
             if variadic:
@@ -3925,7 +3913,11 @@ local function ptrParts(ptr: any): (buffer, number)
         local offset = if type(ptr.off) == "number" then ptr.off else 0
         return ptr.buf, offset
     end
-    error("expected a buffer-backed C pointer; got " .. typeof(ptr))
+    local trace = ""
+    if debug and type(debug.traceback) == "function" then
+        trace = "\n" .. debug.traceback("C pointer call stack:", 2)
+    end
+    error("expected a buffer-backed C pointer; got " .. typeof(ptr) .. trace, 0)
 end
 local function tablePointerParts(ptr: any)
     if type(ptr) ~= "table" or ptr.__c2luau_ref then return nil, nil end
@@ -3947,6 +3939,13 @@ function System.realloc(ptr: any, size: number): buffer
     return new
 end
 function System.ptr_compare(a: any, b: any, op: string): boolean
+    -- C null pointers are valid operands for equality/inequality checks.
+    -- They are not buffer-backed values and must not be sent through ptrParts.
+    if a == nil or b == nil then
+        if op == "eq" then return a == b end
+        if op == "ne" then return a ~= b end
+        error("relational comparison involving a null C pointer")
+    end
     local aa, ao = tablePointerParts(a)
     local ba, bo = tablePointerParts(b)
     if aa ~= nil or ba ~= nil then
@@ -3973,6 +3972,12 @@ function System.ptr_compare(a: any, b: any, op: string): boolean
     error("unknown pointer comparison operator: " .. op)
 end
 function System.ptr_add(ptr: any, offset: number): any
+    -- Preserve NULL for the common C expression NULL + 0. Any non-zero
+    -- arithmetic on NULL remains an explicit error rather than inventing storage.
+    if ptr == nil then
+        if offset == 0 then return nil end
+        error("pointer arithmetic on a null C pointer")
+    end
     local array, index = tablePointerParts(ptr)
     if array ~= nil then
         return { __c2luau_array = array, __c2luau_index = index + offset }
@@ -4428,7 +4433,12 @@ inputAdapter.bind(shared)
 
 -- D_SRB2Main performs engine initialization; D_SRB2Loop owns the frame loop.
 task.spawn(function()
-    local okMain, mainError = pcall(main)
+    local okMain, mainError = xpcall(main, function(err)
+        if debug and type(debug.traceback) == "function" then
+            return debug.traceback(tostring(err), 2)
+        end
+        return tostring(err)
+    end)
     if not okMain then
         warn("[SRB2] Engine initialization failed: " .. tostring(mainError))
         return
@@ -4440,7 +4450,12 @@ task.spawn(function()
         return
     end
 
-    local okLoop, loopError = pcall(gameLoop)
+    local okLoop, loopError = xpcall(gameLoop, function(err)
+        if debug and type(debug.traceback) == "function" then
+            return debug.traceback(tostring(err), 2)
+        end
+        return tostring(err)
+    end)
     if not okLoop then
         warn("[SRB2] Game loop stopped with an error: " .. tostring(loopError))
     end
