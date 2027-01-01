@@ -796,6 +796,119 @@ LIBC = {"fopen", "fclose", "fread", "fwrite", "fseek", "ftell", "fgets", "fgetc"
         "opendir", "readdir", "closedir", "rewinddir", "stat", "lstat", "realpath", "fileno", "fstat", "strerror", "__errno_location", "setbuf"}
 
 
+# z_zone.c keeps a header in front of every block and finds it with pointer
+# subtraction. A Luau buffer cannot be offset that way, so the header lives in a
+# side table keyed by the payload buffer.
+ZONE_OVERRIDES: dict[str, str] = {
+"Z_Malloc2": r'''function(size, tag, user, alignbits, file, line)
+    if user == nil and tag >= shared.PU_PURGELEVEL then
+        platform.compat["I_Error"]("Z_Malloc: attempted to allocate purgable block (size %s) with no user", shared.sizeu1(size))
+    end
+    local ptr = buffer.create(size)
+    zone[ptr] = { tag = tag, user = user, size = size, file = file, line = line }
+    if user ~= nil then platform.system.assignDeref(user, ptr) end
+    return ptr
+end''',
+"Z_Calloc2": r'''function(size, tag, user, alignbits, file, line)
+    -- buffer.create is already zero filled
+    return shared.__impl_Z_Malloc2(size, tag, user, alignbits, file, line)
+end''',
+"Z_Free2": r'''function(ptr, file, line)
+    if ptr == nil then return end
+    local key = zoneKey(ptr)
+    local block = zone[key]
+    if block == nil then
+        -- typed records and arrays are left to the Luau garbage collector
+        if typeof(key) ~= "buffer" then return end
+        platform.compat["I_Error"]("Z_Free at %s:%d: wrong id", file, line)
+        return
+    end
+    if block.tag ~= shared.PU_LUA then shared.LUA_InvalidateUserdata(ptr) end
+    if block.user ~= nil then platform.system.assignDeref(block.user, nil) end
+    zone[key] = nil
+end''',
+"Z_Realloc2": r'''function(ptr, size, tag, user, alignbits, file, line)
+    if size == 0 then
+        shared.__impl_Z_Free2(ptr, file, line)
+        return nil
+    end
+    if ptr == nil then
+        return shared.__impl_Z_Malloc2(size, tag, user, alignbits, file, line)
+    end
+    local key = zoneKey(ptr)
+    local block = zone[key]
+    if block == nil then
+        if typeof(key) ~= "buffer" then return ptr end
+        platform.compat["I_Error"]("Z_ReallocAlign at %s:%d: wrong id", file, line)
+    end
+    local result = shared.__impl_Z_Malloc2(size, tag, user, alignbits, file, line)
+    buffer.copy(result, 0, key, 0, math.min(size, block.size))
+    -- the old owner must not be cleared if it now holds the new block
+    if block.user == user then block.user = nil end
+    shared.__impl_Z_Free2(key, file, line)
+    return result
+end''',
+"Z_FreeTags": r'''function(lowtag, hightag)
+    local doomed = {}
+    for ptr, block in zone do
+        if block.tag >= lowtag and block.tag <= hightag then table.insert(doomed, ptr) end
+    end
+    for _, ptr in doomed do
+        if zone[ptr] then shared.__impl_Z_Free2(ptr, "src/z_zone.c", 402) end
+    end
+end''',
+"Z_IterateTags": r'''function(lowtag, hightag, iterfunc)
+    if not iterfunc then platform.compat["I_Error"]("Z_IterateTags: no iterator function was given") end
+    local matches = {}
+    for ptr, block in zone do
+        if block.tag >= lowtag and block.tag <= hightag then table.insert(matches, ptr) end
+    end
+    for _, ptr in matches do
+        if zone[ptr] and platform.libc.truthy(iterfunc(ptr)) then
+            shared.__impl_Z_Free2(ptr, "src/z_zone.c", 428)
+        end
+    end
+end''',
+"Z_CheckHeap": r'''function(i)
+    for ptr, block in zone do
+        if block.user ~= nil and platform.system.deref(block.user) ~= ptr then
+            platform.compat["I_Error"]("Z_CheckHeap %d: block owned by %s:%d doesn't have a proper user", i, block.file, block.line)
+        end
+    end
+end''',
+"Z_ChangeTag2": r'''function(ptr, tag, file, line)
+    if ptr == nil then return end
+    local block = zone[zoneKey(ptr)]
+    if block == nil then return end
+    if tag >= shared.PU_PURGELEVEL and block.user == nil then
+        platform.compat["I_Error"]("Internal memory management error: tried to make block purgable but it has no owner")
+    end
+    block.tag = tag
+end''',
+"Z_SetUser2": r'''function(ptr, newuser, file, line)
+    if ptr == nil then return end
+    local block = zone[zoneKey(ptr)]
+    if block ~= nil then block.user = newuser end
+    if newuser ~= nil then platform.system.assignDeref(newuser, ptr) end
+end''',
+"Z_TagsUsage": r'''function(lowtag, hightag)
+    local total = 0
+    for _, block in zone do
+        if block.tag >= lowtag and block.tag <= hightag then total += block.size end
+    end
+    return total
+end''',
+}
+
+ZONE_PRELUDE = r'''local zone = {}
+local function zoneKey(ptr)
+    if type(ptr) == "table" and typeof(ptr.buf) == "buffer" and (ptr.off or 0) == 0 then
+        return ptr.buf
+    end
+    return ptr
+end'''
+
+
 class CToLuau:
     def __init__(self, root: Path, ast: dict[str, Any], source: Path, out_root: Path,
                  globals_registry: set[str], global_types: dict[str, str], known_functions: set[str],
@@ -2364,6 +2477,13 @@ class CToLuau:
         labels = self.collect_labels(body)
         trace_detail(f"            {name}: label scan {time.perf_counter() - phase_started:.2f}s")
         self.goto_enabled = bool(labels)
+        if self.source.name == "z_zone.c" and name in ZONE_OVERRIDES:
+            # The prelude is emitted once, before the first replaced function.
+            if ZONE_PRELUDE not in self.lines:
+                self.emit(ZONE_PRELUDE)
+            self.emit(f"shared.__impl_{name} = {ZONE_OVERRIDES[name]}")
+            self.emit()
+            return
         storage = node.get("storageClass", "")
         if name in {"FixedMul", "FixedDiv"}:
             helper = "fixedMul" if name == "FixedMul" else "fixedDiv"
