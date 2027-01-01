@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Clang-AST based C -> Luau translator for the SRB2 codebase.
+"""Clang-AST based C -> Luau translator for the SRB2 codebase (startup guard fix v7).
 
 This is deliberately an AST frontend: the C preprocessor, header search,
 conditional compilation, typedef resolution, and expression parsing are done
@@ -2512,6 +2512,18 @@ class CToLuau:
         else:
             self.emit(f"{target} = function({', '.join(args)})")
         with self.block():
+            # During D_SRB2Main, the first M_NewGameDataStruct() call invokes
+            # M_ClearSecrets(), which refreshes skin availability before the
+            # caller assigns the returned object to shared.clientGamedata.
+            # R_GetSkinAvailabilities() reads clientGamedata.unlocked, so emit
+            # a harmless zero result until that global is initialized. Without
+            # this guard, ptr_read_scalar(nil, ...) reaches ptrParts(nil) and
+            # aborts engine startup with "expected a buffer-backed C pointer".
+            if self.source.name == "r_skins.c" and name == "R_GetSkinAvailabilities":
+                self.emit("if shared.clientGamedata == nil or shared.clientGamedata.unlocked == nil then")
+                with self.block():
+                    self.emit("do return 0 end")
+                self.emit("end")
             if self.goto_enabled:
                 self.emit("local __goto_label = nil")
             if variadic:
