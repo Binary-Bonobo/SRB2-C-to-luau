@@ -238,6 +238,9 @@ def default_value(t: str) -> str:
     if rows and type_is_byte_array(rows.group(1) + rows.group(3)):
         inner = default_value(rows.group(1) + rows.group(3))
         return f"(function() local t = {{}} for i = 1, {rows.group(2)} do t[i] = {inner} end return t end)()"
+    if re.search(r"\(\s*\*(?:\s|const|\*)*\[", t0):
+        # void (*name[N])(...): an array of function pointers, not one pointer
+        return "{}"
     if "(*)" in t0 or re.search(r"\(\s*\*", t0):
         return "nil"
     if t0.endswith("*"):
@@ -4274,10 +4277,76 @@ class RobloxInstance:
 
 
 def _roblox_startup_local_script(model_name: str) -> str:
-    """Client bootstrap: load every translated module, then enter SRB2 init/loop."""
-    return '''--!strict
--- Generated SRB2 client launcher. Place the parent model under StarterPlayerScripts.
+    """Client launcher: display, video/input adapters, then SRB2 init/loop."""
+    return r'''--!strict
+-- SRB2 Roblox launcher: create the on-screen framebuffer before engine startup.
+local Players = game:GetService("Players")
+local AssetService = game:GetService("AssetService")
+
 local packageRoot = script.Parent
+local platformRoot = packageRoot:WaitForChild("platform")
+local video = require(platformRoot:WaitForChild("video"))
+
+-- This GUI only hosts pixels produced by SRB2's software renderer.
+local player = Players.LocalPlayer
+assert(player ~= nil, "SRB2 display must be started by a LocalScript")
+local playerGui = player:WaitForChild("PlayerGui")
+local oldGui = playerGui:FindFirstChild("SRB2Display")
+if oldGui then oldGui:Destroy() end
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "SRB2Display"
+screenGui.ResetOnSpawn = false
+screenGui.IgnoreGuiInset = true
+screenGui.DisplayOrder = 10000
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+screenGui.Parent = playerGui
+
+local imageLabel = Instance.new("ImageLabel")
+imageLabel.Name = "SRB2Framebuffer"
+imageLabel.BackgroundTransparency = 0
+imageLabel.BackgroundColor3 = Color3.new(0, 0, 0)
+imageLabel.BorderSizePixel = 0
+imageLabel.Size = UDim2.fromScale(1, 1)
+imageLabel.Position = UDim2.fromScale(0, 0)
+imageLabel.ImageColor3 = Color3.new(1, 1, 1)
+imageLabel.ImageTransparency = 0
+imageLabel.ScaleType = Enum.ScaleType.Fit
+imageLabel.ResampleMode = Enum.ResamplerMode.Pixelated
+imageLabel.ZIndex = 1
+imageLabel.Parent = screenGui
+
+local editableImage: EditableImage? = nil
+local imageCreated, imageOrError = pcall(function()
+    local image = AssetService:CreateEditableImage({
+        Size = Vector2.new(video.width, video.height),
+    })
+    assert(image ~= nil, "CreateEditableImage returned nil (client editable-image memory budget may be exhausted)")
+    imageLabel.ImageContent = Content.fromObject(image)
+
+    return image
+end)
+
+if imageCreated then
+    editableImage = imageOrError :: EditableImage
+    video.bind(editableImage)
+    print(string.format("[SRB2] EditableImage surface created (%dx%d)", video.width, video.height))
+    video.onPresented = function(info)
+        print(string.format(
+            "[SRB2] First framebuffer upload: %dx%d, bpp=%d, paletteReady=%s, non-black pixels=%d/%d (upload alone does not confirm visible game artwork)",
+            info.width, info.height, info.bpp, tostring(info.paletteReady), info.nonBlackPixels, info.pixelCount
+        ))
+    end
+    video.onVisiblePixels = function(info)
+        print(string.format(
+            "[SRB2] SRB2 framebuffer contains non-black pixels: %d/%d",
+            info.nonBlackPixels, info.pixelCount
+        ))
+    end
+else
+    error("[SRB2] EditableImage creation/display failed: " .. tostring(imageOrError), 0)
+end
+
 local initModule = packageRoot:WaitForChild("init")
 assert(initModule:IsA("ModuleScript"), "SRB2Luau.init must be a ModuleScript")
 
@@ -4289,10 +4358,61 @@ end
 local shared = sharedOrError
 assert(type(shared) == "table", "SRB2 bootstrap did not return its shared registry")
 
+-- Roblox presents SRB2's indexed software framebuffer; select that real renderer.
+assert(type(shared.render_soft) == "number", "SRB2 software renderer constant is unavailable")
+shared.rendermode = shared.render_soft
+print("[SRB2] Roblox software renderer selected")
+
+-- Functions the translation left unimplemented.
+local system = require(platformRoot:WaitForChild("system"))
+
+local function changeCase(convert)
+    return function(text)
+        local i = 0
+        while true do
+            local c = system.ptr_readu8(text, i)
+            if c == 0 then return text end
+            system.ptr_writeu8(text, i, string.byte(convert(string.char(c))))
+            i += 1
+        end
+    end
+end
+shared.__impl_strupr = changeCase(string.upper)
+shared.__impl_strlwr = changeCase(string.lower)
+
+-- Plain integer division in place of libdivide: "magic" holds the divisor.
+shared.__impl_libdivide_u32_gen = function(d)
+    return { magic = d % 4294967296, more = 0 }
+end
+shared.__impl_libdivide_u32_do = function(numer, denom)
+    return (numer % 4294967296) // denom.value.magic
+end
+
+-- A single fixed video mode.
+local modeName = string.format("%dx%d", video.width, video.height)
+shared.__impl_VID_PrepareModeList = function() end
+shared.__impl_VID_CheckRenderer = function() return shared.render_soft end
+shared.__impl_VID_NumModes = function() return 1 end
+shared.__impl_VID_GetModeName = function(_mode) return modeName end
+shared.__impl_VID_GetModeForSize = function(_w, _h) return 0 end
+shared.__impl_VID_SetMode = function(mode)
+    local vid = shared.vid
+    vid.modenum, vid.recalc = mode, 1
+    vid.width, vid.height, vid.bpp, vid.rowbytes = video.width, video.height, 1, video.width
+    shared.rendermode = shared.render_soft
+    video.attachScreens(shared)
+    return 1
+end
+
 local main = shared.D_SRB2Main
 if type(main) ~= "function" then
     error("[SRB2] D_SRB2Main was not exported. Check that src/d_main.c was translated.", 0)
 end
+
+-- The generated engine queues input through D_PostEvent. Bind Roblox's real
+-- input events before startup so the first menu/title-screen tic can receive them.
+local inputAdapter = require(platformRoot:WaitForChild("input"))
+inputAdapter.bind(shared)
 
 -- D_SRB2Main performs engine initialization; D_SRB2Loop owns the frame loop.
 task.spawn(function()
